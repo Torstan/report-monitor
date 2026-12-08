@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Report API architecture</title>
+<style>
+  :root { color-scheme: light dark; --paper: #faf9f5; --ink: #1a282d; --muted: #42585d; --line: #657a7e; --accent: #106257; --tint: #e6f1ec; }
+  @media (prefers-color-scheme: dark) {
+    :root { --paper: #152126; --ink: #e4efed; --muted: #bdceca; --line: #95a9a8; --accent: #91ddbd; --tint: #213a36; }
+  }
+  * { box-sizing: border-box; }
+  html { font: 17px/1.55 Inter, system-ui, sans-serif; }
+  body { margin: 0 auto; padding: 2rem 1.25rem 4rem; max-width: 64rem; background: var(--paper); color: var(--ink); }
+  h1, h2 { font-family: "STIX Two Text", Georgia, serif; line-height: 1.16; }
+  h1 { font-size: 2.5rem; margin: 0 0 .5rem; }
+  h2 { font-size: 1.55rem; margin: 2rem 0 .4rem; }
+  p { max-width: 72ch; margin: .5rem 0; }
+  a { color: var(--accent); text-underline-offset: .15em; }
+  a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  code { font-family: "IBM Plex Mono", monospace; font-size: .9em; }
+  figure { margin: 1rem 0; }
+  .drawing { overflow-x: auto; border: 1px solid var(--line); border-radius: .4rem; }
+  svg { display: block; min-width: 42rem; width: 100%; height: auto; }
+  svg text { fill: var(--ink); font: 16px Inter, system-ui, sans-serif; }
+  svg .small { fill: var(--muted); font-size: 14px; }
+  svg rect { fill: var(--paper); stroke: var(--line); stroke-width: 1.5; rx: 6; }
+  svg .active { fill: var(--tint); stroke: var(--accent); }
+  svg .optional { stroke-dasharray: 5 4; }
+  svg .edge { fill: none; stroke: var(--line); stroke-width: 1.8; marker-end: url(#arrow); }
+  svg .handoff { stroke-dasharray: 6 4; }
+  svg a:hover rect, svg a:focus rect { stroke: var(--accent); stroke-width: 3; }
+  figcaption, .sources { color: var(--muted); font-size: .91rem; }
+  figcaption { margin-top: .5rem; }
+  .flow { display: flex; flex-wrap: wrap; gap: .5rem; list-style: none; padding: 0; margin: .75rem 0; align-items: center; }
+  .flow li { display: flex; align-items: center; gap: .5rem; }
+  .flow li + li::before { content: '→'; color: var(--muted); }
+  .flow span { border: 1px solid var(--line); border-radius: .25rem; padding: .35rem .6rem; }
+  .sources { margin-top: .65rem; }
+</style>
+<main>
+  <h1>Report API architecture</h1>
+  <p>Services using the C++ or Rust SDK record latency locally. Once per complete UTC minute, a background sender posts the aggregates to the HTTP service. The service acknowledges each batch after ClickHouse accepts the insert.</p>
+
+  <figure>
+    <div class="drawing">
+      <svg viewBox="0 0 1000 490" role="img" aria-labelledby="overview-title overview-desc">
+        <title id="overview-title">Local recording, synchronous HTTP delivery and two query paths</title>
+        <desc id="overview-desc">Applications return after the enqueue attempt. The SDK collector aggregates observations and the sender delivers each completed UTC minute. SQL clients wait for the HTTP query and Grafana queries ClickHouse directly.</desc>
+        <defs>
+          <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 10 5 0 10z" fill="var(--line)"/></marker>
+        </defs>
+        <g class="edges">
+          <path class="edge" d="M60 65v54"/><text class="small" x="75" y="99">submit latency and return</text>
+          <path class="edge handoff" d="M60 170v54"/><text class="small" x="75" y="202">collector closes a UTC minute</text>
+          <path class="edge" d="M60 275v54"/><text class="small" x="75" y="308">POST /v1/metrics/batches</text>
+          <path class="edge" d="M400 65v264"/><text class="small" x="415" y="307">POST /v1/query</text>
+          <path class="edge optional" d="M745 65v368"/><text class="small" x="760" y="406">Native SELECT · grafana_reader</text>
+          <path class="edge" d="M60 380v53"/><text class="small" x="75" y="412">INSERT with flush_id</text>
+          <path class="edge" d="M400 380v53"/><text class="small" x="415" y="412">execute read-only SQL</text>
+        </g>
+        <g text-anchor="middle">
+          <a href="#recording"><rect x="32" y="12" width="296" height="53"/><text x="180" y="36">Application</text><text class="small" x="180" y="56">C++ · Rust</text></a>
+          <a href="#query"><rect x="372" y="12" width="296" height="53"/><text x="520" y="36">SQL client</text><text class="small" x="520" y="56">analysis or integration test</text></a>
+          <a href="grafana/dashboards/report-api.json"><rect class="optional" x="712" y="12" width="256" height="53"/><text x="840" y="36">Grafana</text><text class="small" x="840" y="56">root :3000 · traffic demo :3001</text></a>
+          <a href="#recording"><rect class="active" x="32" y="119" width="296" height="51"/><text x="180" y="142">Bounded input → collector</text><text class="small" x="180" y="161">full input drops the incoming observation</text></a>
+          <a href="#delivery"><rect x="32" y="224" width="296" height="51"/><text x="180" y="247">Bounded queue → sender</text><text class="small" x="180" y="266">sorted rows and one stable flush ID</text></a>
+          <a href="#ingest"><rect class="active" x="32" y="329" width="296" height="51"/><text x="180" y="352">HTTP service · batch handler</text><text class="small" x="180" y="372">validate, write, acknowledge</text></a>
+          <a href="#query"><rect class="active" x="372" y="329" width="296" height="51"/><text x="520" y="352">HTTP service · query handler</text><text class="small" x="520" y="372">validate SQL, bind values, return rows</text></a>
+          <a href="init.sql"><rect x="32" y="433" width="936" height="43"/><text x="500" y="460">ClickHouse · metrics.realtime_metric</text></a>
+        </g>
+      </svg>
+    </div>
+    <figcaption>Applications can keep recording through an HTTP or database outage. Delivery delays make queries stale. An evicted or rejected batch leaves a gap for both SQL clients and Grafana.</figcaption>
+  </figure>
+  <nav aria-label="Architecture details"><a href="#recording">Recording</a> · <a href="#rotation">Rotation</a> · <a href="#delivery">Delivery and shutdown</a> · <a href="#ingest">HTTP inserts</a> · <a href="#query">Read-only SQL</a></nav>
+
+  <section id="recording">
+    <h2>Recording a latency observation</h2>
+    <p>Each SDK groups observations by metric name and five positional tags. Call <code>Stats()</code> in C++ or <code>stats()</code> in Rust for observation and delivery counters.</p>
+    <p>Each host load generator sends <code>user_req</code> observations to one reporter per process. At one million calls per second, both use 20 producers with a common 10 ms deadline and 500 individual calls per producer per tick. The <code>--qps</code> target counts local SDK calls per second. Grafana shows the recorded rate after a full minute reaches ClickHouse. <a href="cpp/tests/traffic.cpp">C++ generator</a> · <a href="rust/examples/traffic.rs">Rust generator</a> · <a href="test/README.md">Load test commands</a></p>
+    <p>C++ recording path</p>
+    <ol class="flow" aria-label="C++ recording path"><li><span>Report selects one shard</span></li><li><span>Append each latency and share consecutive equal keys</span></li><li><span>Collector detaches the buffer</span></li><li><span>Look up each run and record every value in HDR</span></li></ol>
+    <p>C++ has 32 input shards with room for 1,024 observations per shard. A full shard counts each incoming drop. C++ copies the name and five tags when a new run starts. The first shard to raise the shared input flag wakes the collector, which clears the flag before draining the shards. Only the collector touches the window and accumulators. <a href="cpp/src/observation_ingress.cpp">C++ ingress</a> · <a href="cpp/src/reporter.cpp">Collector wake-up</a> · <a href="cpp/src/window_manager.cpp">C++ window</a> · <a href="DECISIONS.md#d012-collect-c-observations-off-the-caller-thread">D012 · background collection</a></p>
+    <p>Rust recording path</p>
+    <ol class="flow" aria-label="Rust recording path"><li><span>Borrow name and tags</span></li><li><span>Append latency to one shard</span></li><li><span>Collector detaches the buffer</span></li><li><span>Resolve series and record each value in HDR</span></li></ol>
+    <p>Each thread reuses a shard for 64 calls. A shard holds up to 1,024 latencies. Consecutive observations with identical names and tags share an owned key, so the collector looks up their series once. Every value contributes to the histogram and exact totals. A full shard counts the incoming drop. Only the collector locks all 32 shards, in index order, to switch the minute for all producers. <a href="rust/src/ingress.rs">Rust ingress</a> · <a href="rust/src/window.rs">Window and statistics</a> · <a href="rust/src/accumulator.rs">HDR aggregates</a></p>
+  </section>
+
+  <section id="rotation">
+    <h2>Closing a UTC minute</h2>
+    <p>Both SDKs switch all shards in one cut. New submissions enter the next window while the collector finishes the old one.</p>
+    <ol class="flow" aria-label="Completed window path"><li><span>Detach complete window</span></li><li><span>Compute percentiles</span></li><li><span>Sort rows by series key</span></li><li><span>Assign batch ID and enqueue</span></li></ol>
+    <p>Warm-up ends when the timer opens the first UTC minute window. Valid reports before then leave the accepted and drop counters at zero. A missed whole minute discards the active window. <code>dropped_partial_window_observations</code> counts its samples and each valid report skipped until the timer opens another window. Closing the reporter adds the remaining partial window's sample count.</p>
+    <p class="sources"><a href="cpp/src/reporter.cpp">C++ timer and close sequence</a> · <a href="rust/src/reporter.rs">Rust timer and final cut</a> · <a href="README.md#window-and-aggregation-semantics">Minute and percentile contracts</a> · <a href="DECISIONS.md#d010-exclude-warm-up-from-partial-window-loss">D010 · warm-up statistics</a></p>
+  </section>
+
+  <section id="delivery">
+    <h2>Delivering and draining completed batches</h2>
+    <p>Rotation is the sole producer. A sender takes each completed batch and waits for its HTTP status. C++ uses libcurl and Rust uses reqwest with rustls.</p>
+    <figure><ol class="flow" aria-label="Delivery outcomes"><li><span>POST with stable flush ID</span></li><li><span>200 completes the batch</span></li></ol>
+    <figcaption>Network errors, 408, 429 and 5xx use exponential backoff, up to seven attempts. A permanent 4xx drops the batch and frees the sender for the next one.</figcaption></figure>
+    <figure><ol class="flow" aria-label="Shutdown path"><li><span>Stop admission</span></li><li><span>Finish rotation</span></li><li><span>End batch production</span></li><li><span>Drain queue and close transport</span></li></ol>
+    <figcaption>The queue can evict its oldest waiting batch. In-flight work counts toward pending rows and batches. The caller can inspect drop counts and the close result.</figcaption></figure>
+    <p class="sources"><a href="DECISIONS.md#d002-end-batch-production-by-closing-the-sender-queue">D002 · queue ownership</a> · <a href="cpp/src/sender.cpp">C++ sender</a> · <a href="cpp/src/http_writer.cpp">C++ HTTP writer</a> · <a href="README.md#stats-and-buffering">Buffering contract</a></p>
+    <h3>Rust thread and connection ownership</h3>
+    <figure><ol class="flow" aria-label="Rust delivery and shutdown"><li><span>Collector closes batch production</span></li><li><span>Private Tokio runtime drives request or retry</span></li><li><span>Close joins the sender and returns its result</span></li></ol>
+    <figcaption>The first close sets the drain deadline. A timeout interrupts the HTTP request or the retry wait and preserves outstanding batch and row counts. Once the sender receives HTTP 200, the batch counts as delivered even if shutdown interrupts the response body.</figcaption></figure>
+    <p class="sources"><a href="rust/src/reporter.rs">Lifecycle</a> · <a href="rust/src/sender.rs">Queue and cancellation</a> · <a href="rust/src/http_writer.rs">HTTP and TLS</a> · <a href="DECISIONS.md#d013-add-a-synchronous-rust-sdk-with-a-private-delivery-runtime">D013 · Rust SDK</a></p>
+    <h3>C++ thread and connection ownership</h3>
+    <figure><ol class="flow" aria-label="C++ handoff"><li><span>Rotation thread snapshots</span></li><li><span>Queue signals sender thread</span></li><li><span>libcurl polls for HTTP completion</span></li></ol>
+    <figcaption>Relative waits use a steady clock. Close wakes rotation. An expired drain budget wakes the sender's backoff and libcurl poll before the threads are joined. A synchronous OS resolver can delay the join during DNS lookup.</figcaption></figure>
+    <p class="sources"><a href="README.md#cpp">C++ API</a> · <a href="cpp/src/reporter.cpp">Thread lifecycle</a> · <a href="cpp/src/sender.cpp">Queue and retries</a> · <a href="cpp/src/http_writer.cpp">HTTP and cancellation</a></p>
+  </section>
+
+  <section id="ingest">
+    <h2>Writing a completed batch</h2>
+    <p>SDK senders call <code>POST /v1/metrics/batches</code> with one flush ID, process metadata and rows. The HTTP service owns the Native write pool and the table's 19 input columns.</p>
+    <figure><ol class="flow" aria-label="Synchronous insert"><li><span>Check bearer, body and rows</span></li><li><span>Pad five tags</span></li><li><span>Native INSERT with deduplication token</span></li><li><span>200 and accepted_rows</span></li></ol>
+    <figcaption>Any replica can handle a replay. ClickHouse owns the deduplication window. A failed or timed-out store call returns 503 or 504 to the sender.</figcaption></figure>
+    <p>Ingestion rejects <code>timestamp_ms_utc</code> values beyond <code>9223372036854</code> (2262-04-11) with HTTP 400 so upstream <code>ch-go</code> cannot wrap timestamps across its <code>int64</code> nanosecond range.</p>
+    <p class="sources"><a href="http-server/handler.go">HTTP contract</a> · <a href="http-server/clickhouse.go">Store and write pool</a> · <a href="init.sql">Table and deduplication window</a> · <a href="DECISIONS.md#d008-bound-ingestion-timestamps-instead-of-vendoring-ch-go">D008 · timestamp bound</a></p>
+  </section>
+
+  <section id="query">
+    <h2>Reading stored metrics</h2>
+    <p>SQL clients send a single statement and optional scalar parameters to <code>POST /v1/query</code>. In both local stacks, Grafana's five cascading filters and four panels query the metrics table directly as <code>grafana_reader</code> with <code>readonly=1</code>. Both stacks load the same dashboard file. Each keeps saved dashboard copies in its own Grafana volume.</p>
+    <figure><ol class="flow" aria-label="Read-only execution"><li><span>Check bearer and 1 MiB body</span></li><li><span>Check statement and bind @names</span></li><li><span>Execute with readonly=1 and limits</span></li><li><span>Return typed columns and rows</span></li></ol>
+    <figcaption>A configured read account has its own Native pool. Otherwise the service applies the same read-only settings on the primary pool. Timeouts and row limits bound queries. <code>GET /readyz</code> checks every configured pool. <code>GET /healthz</code> reports process liveness.</figcaption></figure>
+    <p class="sources"><a href="http-server/sql_guard.go">SQL scanner</a> · <a href="http-server/clickhouse.go">Query execution</a> · <a href="http-server/cmd/http-server/main.go">Configuration and shutdown</a> · <a href="http-server/clickhouse_integration_test.go">Real database cases</a> · <a href="grafana/dashboards/report-api.json">Shared dashboard SQL</a> · <a href="grafana/clickhouse-reader.sql">Reader permissions</a> · <a href="compose.yaml">Root stack</a> · <a href="test/compose.yaml">Traffic demo</a> · <a href="DECISIONS.md#d006-serve-completed-batches-and-read-only-queries-over-http">D006 · service boundary</a></p>
+  </section>
+</main>
+</html>

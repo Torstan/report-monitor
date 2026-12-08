@@ -1,0 +1,52 @@
+cmake_minimum_required(VERSION 3.16)
+project(report_api LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+option(REPORT_API_BUILD_TESTS "Build the C++ reporter tests" ON)
+find_package(Threads REQUIRED)
+find_package(CURL 7.68 REQUIRED)
+find_package(hdr_histogram CONFIG QUIET)
+if(NOT TARGET hdr_histogram::hdr_histogram)
+    find_path(HDR_INCLUDE_DIR hdr/hdr_histogram.h)
+    find_library(HDR_LIBRARY NAMES hdr_histogram hdr_histogram_static)
+    if(NOT HDR_INCLUDE_DIR OR NOT HDR_LIBRARY)
+        message(FATAL_ERROR "Install hdrhistogram_c or set CMAKE_PREFIX_PATH to its installation")
+    endif()
+    add_library(hdr_histogram::hdr_histogram UNKNOWN IMPORTED)
+    set_target_properties(hdr_histogram::hdr_histogram PROPERTIES
+        IMPORTED_LOCATION "${HDR_LIBRARY}" INTERFACE_INCLUDE_DIRECTORIES "${HDR_INCLUDE_DIR}")
+endif()
+
+add_library(report_api STATIC
+    src/accumulator.cpp src/window_manager.cpp src/observation_ingress.cpp
+    src/http_writer.cpp src/sender.cpp src/reporter.cpp)
+target_compile_features(report_api PUBLIC cxx_std_17)
+target_include_directories(report_api PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(report_api PRIVATE hdr_histogram::hdr_histogram CURL::libcurl Threads::Threads)
+
+if(REPORT_API_BUILD_TESTS)
+    add_executable(report_api_traffic EXCLUDE_FROM_ALL tests/traffic.cpp)
+    target_link_libraries(report_api_traffic PRIVATE report_api)
+    enable_testing()
+    foreach(suite IN ITEMS types_and_config accumulator_and_window sender_and_reporter
+                           http_writer curl_lifetime ingest_integration)
+        add_executable(test_${suite} tests/test_${suite}.cpp)
+        target_include_directories(test_${suite} PRIVATE src)
+        target_link_libraries(test_${suite} PRIVATE report_api CURL::libcurl)
+        if(suite STREQUAL "curl_lifetime")
+            target_sources(test_curl_lifetime PRIVATE src/http_writer.cpp)
+            target_compile_definitions(test_curl_lifetime PRIVATE
+                curl_global_init=test_curl_global_init curl_global_cleanup=test_curl_global_cleanup)
+        endif()
+        if(suite STREQUAL "ingest_integration")
+            add_test(NAME ${suite} COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ingest_integration.sh"
+                "$<TARGET_FILE:test_ingest_integration>")
+            set_tests_properties(${suite} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+        else()
+            add_test(NAME ${suite} COMMAND test_${suite})
+            set_tests_properties(${suite} PROPERTIES TIMEOUT 30)
+        endif()
+    endforeach()
+endif()

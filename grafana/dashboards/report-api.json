@@ -1,0 +1,383 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "auto"
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
+      "id": 1,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "mean"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "pluginVersion": "4.20.0",
+          "queryType": "sql",
+          "rawSql": "WITH '__all__' AS __all__\nSELECT timestamp AS time,\n    if(tag1 = '', metric_name, concat(metric_name, ' [', tag1, ']')) AS series,\n    sum(sum) / nullIf(sum(count), 0) / 1000.0 AS avg_latency_ms\nFROM metrics.realtime_metric\nWHERE $__timeFilter_ms(timestamp)\n  AND ('__all__' IN (${namespace:sqlstring}) OR namespace IN (SELECT unhex(nullIf(arrayJoin([${namespace:sqlstring}]), '__all__'))))\n  AND ('__all__' IN (${service_name:sqlstring}) OR service_name IN (SELECT unhex(nullIf(arrayJoin([${service_name:sqlstring}]), '__all__'))))\n  AND ('__all__' IN (${metric_name:sqlstring}) OR metric_name IN (SELECT unhex(nullIf(arrayJoin([${metric_name:sqlstring}]), '__all__'))))\n  AND ('__all__' IN (${env:sqlstring}) OR env IN (SELECT unhex(nullIf(arrayJoin([${env:sqlstring}]), '__all__'))))\n  AND ('__all__' IN (${host:sqlstring}) OR host IN (SELECT unhex(nullIf(arrayJoin([${host:sqlstring}]), '__all__'))))\nGROUP BY timestamp, series\nORDER BY timestamp, series",
+          "refId": "A"
+        }
+      ],
+      "title": "Average latency",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "auto"
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
+      "id": 2,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "mean"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "pluginVersion": "4.20.0",
+          "queryType": "sql",
+          "rawSql": "WITH '__all__' AS __all__\nSELECT timestamp AS time,\n    if(tag1 = '', metric_name, concat(metric_name, ' [', tag1, ']')) AS series,\n    sum(count) / 60.0 AS qps\nFROM metrics.realtime_metric\nWHERE $__timeFilter_ms(timestamp)\n  AND ('__all__' IN (${namespace:sqlstring}) OR namespace IN (SELECT unhex(nullIf(arrayJoin([${namespace:sqlstring}]), '__all__'))))\n  AND ('__all__' IN (${service_name:sqlstring}) OR service_name IN (SELECT unhex(nullIf(arrayJoin([${service_name:sqlstring}]), '__all__'))))\n  AND ('__all__' IN (${metric_name:sqlstring}) OR metric_name IN (SELECT unhex(nullIf(arrayJoin([${metric_name:sqlstring}]), '__all__'))))\n  AND ('__all__' IN (${env:sqlstring}) OR env IN (SELECT unhex(nullIf(arrayJoin([${env:sqlstring}]), '__all__'))))\n  AND ('__all__' IN (${host:sqlstring}) OR host IN (SELECT unhex(nullIf(arrayJoin([${host:sqlstring}]), '__all__'))))\nGROUP BY timestamp, series\nORDER BY timestamp, series",
+          "refId": "A"
+        }
+      ],
+      "title": "QPS",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "auto"
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 9
+      },
+      "id": 3,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "mean"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "pluginVersion": "4.20.0",
+          "queryType": "sql",
+          "rawSql": "WITH '__all__' AS __all__\nSELECT timestamp AS time,\n    metric_name,\n    min(min) / 1000.0 AS min_ms,\n    sum(sum) / nullIf(sum(count), 0) / 1000.0 AS avg_ms,\n    avg(p50) / 1000.0 AS avg_instance_p50_ms,\n    avg(p99) / 1000.0 AS avg_instance_p99_ms,\n    avg(p995) / 1000.0 AS avg_instance_p995_ms,\n    max(max) / 1000.0 AS max_ms\nFROM metrics.realtime_metric\nWHERE $__timeFilter_ms(timestamp)\n  AND ('__all__' IN (${namespace:sqlstring}) OR namespace IN (SELECT unhex(nullIf(arrayJoin([${namespace:sqlstring}]), '__all__'))))\n  AND ('__all__' IN (${service_name:sqlstring}) OR service_name IN (SELECT unhex(nullIf(arrayJoin([${service_name:sqlstring}]), '__all__'))))\n  AND ('__all__' IN (${metric_name:sqlstring}) OR metric_name IN (SELECT unhex(nullIf(arrayJoin([${metric_name:sqlstring}]), '__all__'))))\n  AND ('__all__' IN (${env:sqlstring}) OR env IN (SELECT unhex(nullIf(arrayJoin([${env:sqlstring}]), '__all__'))))\n  AND ('__all__' IN (${host:sqlstring}) OR host IN (SELECT unhex(nullIf(arrayJoin([${host:sqlstring}]), '__all__'))))\n  AND tag1 != 'fail'\nGROUP BY timestamp, metric_name\nORDER BY timestamp, metric_name",
+          "refId": "A"
+        }
+      ],
+      "title": "Latency curves",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "clickhouse"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "auto"
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 9
+      },
+      "id": 4,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull",
+            "mean"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "clickhouse"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "pluginVersion": "4.20.0",
+          "queryType": "sql",
+          "rawSql": "WITH '__all__' AS __all__\nSELECT timestamp AS time,\n    if(tag2 = '', 'unknown', tag2) AS error_type,\n    sum(count) / 60.0 AS failure_qps\nFROM metrics.realtime_metric\nWHERE $__timeFilter_ms(timestamp)\n  AND ('__all__' IN (${namespace:sqlstring}) OR namespace IN (SELECT unhex(nullIf(arrayJoin([${namespace:sqlstring}]), '__all__'))))\n  AND ('__all__' IN (${service_name:sqlstring}) OR service_name IN (SELECT unhex(nullIf(arrayJoin([${service_name:sqlstring}]), '__all__'))))\n  AND ('__all__' IN (${metric_name:sqlstring}) OR metric_name IN (SELECT unhex(nullIf(arrayJoin([${metric_name:sqlstring}]), '__all__'))))\n  AND ('__all__' IN (${env:sqlstring}) OR env IN (SELECT unhex(nullIf(arrayJoin([${env:sqlstring}]), '__all__'))))\n  AND ('__all__' IN (${host:sqlstring}) OR host IN (SELECT unhex(nullIf(arrayJoin([${host:sqlstring}]), '__all__'))))\n  AND tag1 = 'fail'\nGROUP BY timestamp, error_type\nORDER BY timestamp, error_type",
+          "refId": "A"
+        }
+      ],
+      "title": "Failure QPS",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "10s",
+  "schemaVersion": 41,
+  "tags": [
+    "report-api"
+  ],
+  "templating": {
+    "list": [
+      {
+        "type": "query",
+        "name": "namespace",
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "clickhouse"
+        },
+        "query": {
+          "refId": "var",
+          "queryType": "sql",
+          "rawSql": "SELECT DISTINCT hex(namespace) AS value, namespace AS label\nFROM metrics.realtime_metric\nWHERE $__timeFilter_ms(timestamp)\nORDER BY namespace"
+        },
+        "current": {
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "multi": true,
+        "includeAll": true,
+        "allValue": "__all__",
+        "refresh": 2
+      },
+      {
+        "type": "query",
+        "name": "service_name",
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "clickhouse"
+        },
+        "query": {
+          "refId": "var",
+          "queryType": "sql",
+          "rawSql": "WITH '__all__' AS __all__\nSELECT DISTINCT hex(service_name) AS value, service_name AS label\nFROM metrics.realtime_metric\nWHERE $__timeFilter_ms(timestamp)\n  AND ('__all__' IN (${namespace:sqlstring}) OR namespace IN (SELECT unhex(nullIf(arrayJoin([${namespace:sqlstring}]), '__all__'))))\nORDER BY service_name"
+        },
+        "current": {
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "multi": true,
+        "includeAll": true,
+        "allValue": "__all__",
+        "refresh": 2
+      },
+      {
+        "type": "query",
+        "name": "metric_name",
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "clickhouse"
+        },
+        "query": {
+          "refId": "var",
+          "queryType": "sql",
+          "rawSql": "WITH '__all__' AS __all__\nSELECT DISTINCT hex(metric_name) AS value, metric_name AS label\nFROM metrics.realtime_metric\nWHERE $__timeFilter_ms(timestamp)\n  AND ('__all__' IN (${namespace:sqlstring}) OR namespace IN (SELECT unhex(nullIf(arrayJoin([${namespace:sqlstring}]), '__all__'))))\n  AND ('__all__' IN (${service_name:sqlstring}) OR service_name IN (SELECT unhex(nullIf(arrayJoin([${service_name:sqlstring}]), '__all__'))))\nORDER BY metric_name"
+        },
+        "current": {
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "multi": true,
+        "includeAll": true,
+        "allValue": "__all__",
+        "refresh": 2
+      },
+      {
+        "type": "query",
+        "name": "env",
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "clickhouse"
+        },
+        "query": {
+          "refId": "var",
+          "queryType": "sql",
+          "rawSql": "WITH '__all__' AS __all__\nSELECT DISTINCT hex(env) AS value, env AS label\nFROM metrics.realtime_metric\nWHERE $__timeFilter_ms(timestamp)\n  AND ('__all__' IN (${namespace:sqlstring}) OR namespace IN (SELECT unhex(nullIf(arrayJoin([${namespace:sqlstring}]), '__all__'))))\n  AND ('__all__' IN (${service_name:sqlstring}) OR service_name IN (SELECT unhex(nullIf(arrayJoin([${service_name:sqlstring}]), '__all__'))))\n  AND ('__all__' IN (${metric_name:sqlstring}) OR metric_name IN (SELECT unhex(nullIf(arrayJoin([${metric_name:sqlstring}]), '__all__'))))\n  AND env != ''\nORDER BY env"
+        },
+        "current": {
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "multi": true,
+        "includeAll": true,
+        "allValue": "__all__",
+        "refresh": 2
+      },
+      {
+        "type": "query",
+        "name": "host",
+        "datasource": {
+          "type": "grafana-clickhouse-datasource",
+          "uid": "clickhouse"
+        },
+        "query": {
+          "refId": "var",
+          "queryType": "sql",
+          "rawSql": "WITH '__all__' AS __all__\nSELECT DISTINCT hex(host) AS value, host AS label\nFROM metrics.realtime_metric\nWHERE $__timeFilter_ms(timestamp)\n  AND ('__all__' IN (${namespace:sqlstring}) OR namespace IN (SELECT unhex(nullIf(arrayJoin([${namespace:sqlstring}]), '__all__'))))\n  AND ('__all__' IN (${service_name:sqlstring}) OR service_name IN (SELECT unhex(nullIf(arrayJoin([${service_name:sqlstring}]), '__all__'))))\n  AND ('__all__' IN (${metric_name:sqlstring}) OR metric_name IN (SELECT unhex(nullIf(arrayJoin([${metric_name:sqlstring}]), '__all__'))))\n  AND ('__all__' IN (${env:sqlstring}) OR env IN (SELECT unhex(nullIf(arrayJoin([${env:sqlstring}]), '__all__'))))\n  AND host != ''\nORDER BY host"
+        },
+        "current": {
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "multi": true,
+        "includeAll": true,
+        "allValue": "__all__",
+        "refresh": 2
+      }
+    ]
+  },
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "Report API Metrics",
+  "uid": "report-api",
+  "version": 1
+}
