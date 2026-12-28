@@ -26,17 +26,21 @@ bool SeriesKey::operator<(const SeriesKey& other) const {
     return std::tie(metric_name, tags) < std::tie(other.metric_name, other.tags);
 }
 
-std::size_t SeriesKeyHash::operator()(const SeriesKey& key) const noexcept {
+std::size_t HashSeriesParts(std::string_view metric_name, const Tags& tags) noexcept {
     uint64_t hash = 14695981039346656037ULL;
-    const auto append = [&](const std::string& part) {
+    const auto append = [&](std::string_view part) {
         for (unsigned char byte : part) {
             hash = (hash ^ byte) * 1099511628211ULL;
         }
         hash = (hash ^ 0xff) * 1099511628211ULL;
     };
-    append(key.metric_name);
-    for (const auto& tag : key.tags) append(tag);
+    append(metric_name);
+    for (const auto& tag : tags) append(tag);
     return static_cast<std::size_t>(hash);
+}
+
+std::size_t SeriesKeyHash::operator()(const SeriesKey& key) const noexcept {
+    return HashSeriesParts(key.metric_name, key.tags);
 }
 
 Accumulator::Accumulator() {

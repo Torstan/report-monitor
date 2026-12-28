@@ -2,7 +2,9 @@
 
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -11,11 +13,25 @@ namespace report_api {
 inline constexpr int kDefaultMaxActiveSeries = 2000;
 inline constexpr int kDefaultMaxPendingBatches = 10;
 inline constexpr std::chrono::milliseconds kDefaultTimeout{5000};
+inline constexpr size_t kDefaultSpscRingCapacity = 16384;
+inline constexpr std::chrono::microseconds kDefaultCollectorPollInterval{500};
 inline constexpr int64_t kMinTrackableUs = 1;
 inline constexpr int64_t kMaxTrackableUs = 100'000'000;
 inline constexpr int kHdrSignificantDigits = 2;
 
 using Tags = std::array<std::string, 5>;
+
+enum class WorkerRole { kCollector, kSender };
+
+// Opaque handle returned by Reporter::RegisterSeries for zero-allocation hot-path recording.
+struct SeriesHandle {
+    static constexpr uint32_t kInvalidId = UINT32_MAX;
+    uint32_t id = kInvalidId;
+
+    constexpr bool valid() const noexcept { return id != kInvalidId; }
+    constexpr bool operator==(SeriesHandle other) const noexcept { return id == other.id; }
+    constexpr bool operator!=(SeriesHandle other) const noexcept { return id != other.id; }
+};
 
 struct HttpConfig {
     std::string endpoint;
@@ -29,6 +45,10 @@ struct Config {
     HttpConfig http;
     int max_active_series = 0;
     int max_pending_batches = 0;
+    size_t spsc_ring_capacity = 0;
+    std::chrono::microseconds collector_poll_interval{0};
+    bool lock_ring_memory = false;
+    std::function<void(WorkerRole)> worker_thread_init;
 };
 
 struct ReporterStats {

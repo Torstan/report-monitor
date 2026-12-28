@@ -17,6 +17,8 @@ struct SeriesKey {
     bool operator<(const SeriesKey& other) const;
 };
 
+std::size_t HashSeriesParts(std::string_view metric_name, const Tags& tags) noexcept;
+
 struct SeriesKeyHash {
     std::size_t operator()(const SeriesKey& key) const noexcept;
 };

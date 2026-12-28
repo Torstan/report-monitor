@@ -121,7 +121,17 @@ std::unique_ptr<report_api::Reporter> reporter;
 auto status = report_api::Reporter::Create(config, &reporter);
 if (!status.ok()) return status;
 
-// In a request handler. Keep the reporter alive across UTC minute boundaries.
+// Low-latency path (zero locks, zero heap allocations, zero syscalls on hot thread):
+report_api::SeriesHandle req_handle{};
+status = reporter->RegisterSeries("user_req", {"succ"}, &req_handle);
+if (!status.ok()) return status;
+
+std::unique_ptr<report_api::ThreadRecorder> recorder;
+status = reporter->CreateThreadRecorder(&recorder);  // Call on the producing thread.
+if (!status.ok()) return status;
+recorder->Record(req_handle, 12);  // Any nonnegative integer value (unit-agnostic).
+
+// Legacy convenience path (reuses per-thread SPSC via thread-local key cache):
 reporter->Report(10, "user_req", {"succ"});
 auto stats = reporter->Stats();
 
@@ -129,9 +139,24 @@ auto stats = reporter->Stats();
 return reporter->Close(std::chrono::seconds(5));
 ```
 
-Each reporter owns two threads. Rotation closes UTC windows and hands them to
-the sender, which owns the libcurl connection. Application threads can call
-`Report`, `Stats` and `Close` concurrently while they hold a live reporter.
+Each reporter owns two threads. Rotation polls per-thread lock-free SPSC rings
+(default `500 µs` via `Config::collector_poll_interval`, ring capacity default
+`16,384` slots via `Config::spsc_ring_capacity`, 256-byte producer/consumer
+cache-line separation), closes UTC windows without locking producers and hands
+completed batches to the sender, which owns the libcurl connection. Application
+threads can call `RegisterSeries`, `CreateThreadRecorder`, `Report`, `Stats`
+and `Close` concurrently while they hold a live reporter; each `ThreadRecorder`
+instance is owned by a single producing thread and retires its ring safely on
+destruction.
+
+For low-latency deployments (sub-microsecond tail targets), set
+`Config::lock_ring_memory = true` (pins ring pages with `mlock`; fails
+`CreateThreadRecorder` explicitly if `RLIMIT_MEMLOCK` is insufficient) and use
+`Config::worker_thread_init` to bind `WorkerRole::kCollector` and
+`WorkerRole::kSender` onto dedicated housekeeping CPU cores separate from
+isolated application cores (on Linux: `isolcpus`, `nohz_full`, `rcu_nocbs`, IRQ
+migration off application cores, and `mlockall`). Avoid placing the collector on
+throttled/background QoS classes, which increase cross-cluster coherence stalls.
 The HTTP base URL can include a path prefix. HTTPS verifies the server
 certificate and hostname. Dial and request budgets default to five seconds.
 
@@ -248,10 +273,14 @@ active-series and write-queue state, insert attempts/failures/successes, and
 the last successful insert time and current insert error. A successful insert
 clears `last_insert_error`.
 
-Both SDKs have 32 input shards with 1,024 pending observations per shard.
-Each collector can process a detached buffer while callers fill the next one.
-When a buffer is full, the caller drops the new sample, increments
-`dropped_queue_full_observations` and returns. This counter is visible immediately.
+C++ gives each producing thread a 256-byte-separated lock-free SPSC ring (default
+16,384 slots × 16-byte POD samples, pre-faulted and optionally `mlock`-pinned on
+attachment) and polls rings in batches (default `500 µs`) without locking
+producers at minute cuts. Rust has 32 input shards with 1,024 pending
+observations per shard, and each collector can process a detached buffer while
+callers fill the next one. When a ring or shard buffer is full, the caller drops
+the new sample, increments `dropped_queue_full_observations` and returns. This
+counter is visible immediately.
 Accepted observations, active series and overflows reflect completed collector work. A stats read leaves
 queued work with the collector. Rebuild C++ clients and the static library
 together when upgrading to this `ReporterStats` layout.

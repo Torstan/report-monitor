@@ -68,6 +68,8 @@ void DefaultsAndRuntimeMetadata() {
     CHECK_OK(NormalizeConfig(config));
     CHECK(config.max_active_series == 2000 && config.max_pending_batches == 10);
     CHECK(config.http.dial_timeout == 5s && config.http.request_timeout == 5s);
+    CHECK(config.spsc_ring_capacity == kDefaultSpscRingCapacity);
+    CHECK(config.collector_poll_interval == kDefaultCollectorPollInterval);
 
     CHECK(::setenv("APP_ENV", "at-create", 1) == 0);
     auto metadata = ReadRuntimeMetadata([](char*, size_t) { return -1; });
@@ -168,7 +170,7 @@ void QueuedCallsOwnTheirInputs() {
     for (uint64_t i = 0; i < load; ++i) reporter->Report(1, "flood");
     reporter->Report(1, "after-full");
     const auto full = reporter->Stats().dropped_queue_full_observations;
-    CHECK(full == load + 2 - 32 * 1'024);
+    CHECK(full == load + 2 - kDefaultSpscRingCapacity);
     CHECK(reporter->Stats().accepted_observations == 0);
     release.store(true);
     clock.now.store(120'000);
@@ -311,6 +313,175 @@ void SteadyTimerWakesAcrossBackwardStep() {
     CHECK(closes == 1);
 }
 
+void ThreadRecorderAndRetiredRingCounters() {
+    Clock clock;
+    int closes = 0;
+    std::vector<MetricRow> rows;
+    auto writer = std::make_unique<Writer>([&](const PendingBatch& batch) {
+        rows.insert(rows.end(), batch.rows.begin(), batch.rows.end());
+        return WriteOutcome{};
+    }, closes);
+
+    auto config = ConfigForTest();
+    config.spsc_ring_capacity = 64;
+    std::unique_ptr<Reporter> reporter;
+    CHECK_OK(ReporterFactory::Create(config, std::move(writer), clock.Timing(), &reporter));
+
+    SeriesHandle h_order{}, h_mem{};
+    CHECK_OK(reporter->RegisterSeries("order_submit", {"sse", "succ"}, &h_order));
+    CHECK_OK(reporter->RegisterSeries("memory_mb", {"engine"}, &h_mem));
+
+    // Advance into an open recording window.
+    clock.Advance(60'000);
+
+    // Spawn 4 short-lived threads that attach ThreadRecorders, write valid + invalid samples,
+    // and exit BEFORE rotation. Collector must drain everything and preserve retired counters.
+    constexpr int workers = 4;
+    constexpr int per_worker = 40;
+    std::vector<std::thread> threads;
+    for (int i = 0; i < workers; ++i) {
+        threads.emplace_back([&, i] {
+            std::unique_ptr<ThreadRecorder> rec;
+            CHECK_OK(reporter->CreateThreadRecorder(&rec));
+            CHECK(!rec->Record(h_order, -5));  // invalid counter on retired ring
+            for (int j = 0; j < per_worker; ++j) {
+                CHECK(rec->Record(h_order, 10 + i));
+            }
+            CHECK(rec->Record(h_mem, 512));
+            // rec destructs and retires ring when thread exits.
+        });
+    }
+    for (auto& t : threads) t.join();
+
+    // Also mix in a legacy Report() call for the same pre-registered series.
+    reporter->Report(100, "order_submit", {"sse", "succ"});
+
+    // Rotate window and close.
+    clock.now.store(120'000);
+    CHECK_OK(reporter->Close(-1ms));
+
+    CHECK(rows.size() == 2);
+    // Sorted alphabetically: memory_mb < order_submit
+    CHECK(rows[0].key.metric_name == "memory_mb" && rows[0].count == workers &&
+          rows[0].sum == workers * 512);
+    int64_t expected_order_sum = 100;
+    for (int i = 0; i < workers; ++i) expected_order_sum += per_worker * (10 + i);
+    CHECK(rows[1].key.metric_name == "order_submit" && rows[1].count == workers * per_worker + 1 &&
+          rows[1].sum == expected_order_sum);
+    const auto s = reporter->Stats();
+    CHECK(s.invalid_intervals == workers);
+    CHECK(s.accepted_observations == static_cast<uint64_t>(workers * (per_worker + 1) + 1));
+    CHECK(s.dropped_queue_full_observations == 0);
+}
+
+void ThreadRecorderSaturationAndRetiredDropAccounting() {
+    Clock clock;
+    std::atomic<bool> paused{false}, release{false};
+    auto timing = clock.Timing();
+    const auto wait = timing.rotation_wait;
+    timing.rotation_wait = [&](auto delay, const auto& stop) {
+        if (clock.observed == 60'000) {
+            paused.store(true);
+            while (!release.load()) std::this_thread::yield();
+        }
+        return wait(delay, stop);
+    };
+    int closes = 0;
+    std::vector<MetricRow> rows;
+    auto writer = std::make_unique<Writer>([&](const PendingBatch& batch) {
+        rows.insert(rows.end(), batch.rows.begin(), batch.rows.end());
+        return WriteOutcome{};
+    }, closes);
+    auto config = ConfigForTest();
+    config.spsc_ring_capacity = 32;
+    std::unique_ptr<Reporter> reporter;
+    CHECK_OK(ReporterFactory::Create(config, std::move(writer), timing, &reporter));
+    SeriesHandle h{};
+    CHECK_OK(reporter->RegisterSeries("burst", {"spsc"}, &h));
+
+    clock.now.store(60'000);
+    clock.tick.store(true);
+    WaitUntil([&] { return paused.load(); });
+
+    std::thread producer([&] {
+        std::unique_ptr<ThreadRecorder> rec;
+        CHECK_OK(reporter->CreateThreadRecorder(&rec));
+        for (int i = 0; i < 100; ++i) rec->Record(h, 7);
+    });
+    producer.join();
+
+    // Even before collector unpauses, retired ring's drop counter must be immediately visible.
+    CHECK(reporter->Stats().dropped_queue_full_observations == 68);
+    release.store(true);
+    clock.now.store(120'000);
+    CHECK_OK(reporter->Close(-1ms));
+
+    CHECK(rows.size() == 1 && rows[0].count == 32 && rows[0].sum == 32 * 7);
+    const auto s = reporter->Stats();
+    CHECK(s.accepted_observations == 32 && s.dropped_queue_full_observations == 68);
+}
+
+void ConcurrentThreadRecordersAndClose() {
+    Clock clock;
+    int closes = 0;
+    auto writer = std::make_unique<Writer>([](auto&) { return WriteOutcome{}; }, closes);
+    auto config = ConfigForTest();
+    config.spsc_ring_capacity = 256;
+    config.collector_poll_interval = 50us;
+    std::unique_ptr<Reporter> reporter;
+    CHECK_OK(ReporterFactory::Create(config, std::move(writer), clock.Timing(), &reporter));
+    clock.Advance(60'000);
+
+    SeriesHandle h{};
+    CHECK_OK(reporter->RegisterSeries("order_match", {"sse"}, &h));
+
+    std::atomic<bool> start{false};
+    std::vector<std::thread> threads;
+    std::unique_ptr<ThreadRecorder> survivor;
+    CHECK_OK(reporter->CreateThreadRecorder(&survivor));
+
+    for (int i = 0; i < 6; ++i) {
+        threads.emplace_back([&, i] {
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            std::unique_ptr<ThreadRecorder> rec;
+            if (reporter->CreateThreadRecorder(&rec).ok()) {
+                for (int j = 0; j < 2'000; ++j) {
+                    rec->Record(h, j);
+                    if ((j & 63) == 0) {
+                        SeriesHandle dyn{};
+                        (void)reporter->RegisterSeries("dyn_" + std::to_string(i), {"t"}, &dyn);
+                        (void)reporter->Stats();
+                    }
+                }
+            }
+            if (i == 0) CHECK_OK(reporter->Close());
+        });
+    }
+    start.store(true, std::memory_order_release);
+    for (auto& t : threads) t.join();
+    CHECK_OK(reporter->Close());
+    CHECK(closes == 1);
+    reporter.reset();
+    // Survivor ThreadRecorder outlives Reporter and destructs safely.
+    CHECK(!survivor->Record(h, 1));
+    survivor.reset();
+}
+
+void WorkerInitExceptionClosesCleanly() {
+    Clock clock;
+    int closes = 0;
+    auto writer = std::make_unique<Writer>([](auto&) { return WriteOutcome{}; }, closes);
+    auto config = ConfigForTest();
+    config.worker_thread_init = [](WorkerRole role) {
+        if (role == WorkerRole::kSender) throw std::runtime_error("affinity failed");
+    };
+    std::unique_ptr<Reporter> reporter;
+    CHECK_OK(ReporterFactory::Create(config, std::move(writer), clock.Timing(), &reporter));
+    const auto st = reporter->Close(2s);
+    CHECK(st.code() == StatusCode::kInternal);
+    CHECK(st.message().find("affinity failed") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -324,4 +495,8 @@ int main() {
     SparseInputWakesCollector();
     TimerExpiryAfterClockCorrection();
     SteadyTimerWakesAcrossBackwardStep();
+    ThreadRecorderAndRetiredRingCounters();
+    ThreadRecorderSaturationAndRetiredDropAccounting();
+    ConcurrentThreadRecordersAndClose();
+    WorkerInitExceptionClosesCleanly();
 }

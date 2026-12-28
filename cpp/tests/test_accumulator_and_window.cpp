@@ -41,20 +41,20 @@ void HistogramBounds() {
 void WindowAdmissionAndDiscard() {
   StatsCounters stats;
   WindowManager windows(4, stats);
-  ObservationIngress ingress(stats);
+  ObservationIngress ingress(4, kDefaultSpscRingCapacity, stats);
   const SeriesKey a{"request", {"ok", "", "", "", "a"}};
   const SeriesKey b{"request", {"ok", "", "", "", "b"}};
   const SeriesKey c{"request", {"zz"}};
   const SeriesKey d{"response", {"aa"}};
   const SeriesKey next{"other", {}};
-  ingress.Cut(ObservationIngress::Phase::recording, windows);
-  CHECK(windows.Rotate(60'000).empty());
+  ingress.Drain(ObservationIngress::Phase::warming, windows);
+  CHECK(ingress.Rotate(60'000, windows).empty());
   for (const auto& key : {d, b, c, a}) ingress.Push(3, key.metric_name, key.tags);
-  ingress.Drain(windows);
+  ingress.Drain(ObservationIngress::Phase::recording, windows);
   for (int i = 0; i < 2; ++i) ingress.Push(3, next.metric_name, next.tags);
   for (int64_t value : {0, 10}) ingress.Push(value, a.metric_name, a.tags);
-  ingress.Cut(ObservationIngress::Phase::recording, windows);
-  auto rows = windows.Rotate(120'000);
+  ingress.Drain(ObservationIngress::Phase::recording, windows);
+  auto rows = ingress.Rotate(120'000, windows);
   CHECK(rows.size() == 4);
   CHECK(rows[0].key == a && rows[1].key == b && rows[2].key == c && rows[3].key == d);
   CHECK(rows[0].timestamp_ms_utc == 60'000 && rows[0].count == 3 && rows[0].sum == 13);
@@ -62,9 +62,10 @@ void WindowAdmissionAndDiscard() {
   ingress.Push(std::numeric_limits<int64_t>::max(), next.metric_name, next.tags);
   ingress.Push(1, next.metric_name, next.tags);
   ingress.Push(0, next.metric_name, next.tags);
-  ingress.Cut(ObservationIngress::Phase::stopped, windows);
+  ingress.Drain(ObservationIngress::Phase::recording, windows);
   windows.Discard();
-  const auto snapshot = stats.Snapshot();
+  auto snapshot = stats.Snapshot();
+  ingress.SnapshotIngressStats(snapshot);
   CHECK(snapshot.dropped_partial_window_observations == 3 && snapshot.active_series == 0);
   CHECK(snapshot.accepted_observations == 9 && snapshot.dropped_new_series == 2);
   CHECK(snapshot.histogram_overflows == 1 && snapshot.sum_overflows == 1);
@@ -73,12 +74,12 @@ void WindowAdmissionAndDiscard() {
 void ConcurrentAdmissionAndUpdates() {
   StatsCounters stats;
   WindowManager windows(4, stats);
-  ObservationIngress ingress(stats);
+  ObservationIngress ingress(4, kDefaultSpscRingCapacity, stats);
   const SeriesKey hot{"hot", {}};
-  ingress.Cut(ObservationIngress::Phase::recording, windows);
-  windows.Rotate(0);
+  ingress.Drain(ObservationIngress::Phase::warming, windows);
+  ingress.Rotate(0, windows);
   ingress.Push(7, hot.metric_name, hot.tags);
-  ingress.Drain(windows);
+  ingress.Drain(ObservationIngress::Phase::recording, windows);
   constexpr int workers = 12;
   constexpr int per_worker = 1'000;
   std::vector<std::thread> threads;
@@ -93,10 +94,11 @@ void ConcurrentAdmissionAndUpdates() {
     });
   }
   for (auto& thread : threads) thread.join();
-  ingress.Cut(ObservationIngress::Phase::recording, windows);
-  const auto snapshot = stats.Snapshot();
+  ingress.Drain(ObservationIngress::Phase::recording, windows);
+  auto snapshot = stats.Snapshot();
+  ingress.SnapshotIngressStats(snapshot);
   CHECK(snapshot.active_series == 4 && snapshot.dropped_new_series == workers - 3);
-  const auto rows = windows.Rotate(60'000);
+  const auto rows = ingress.Rotate(60'000, windows);
   CHECK(rows.size() == 4 && rows.back().key == hot);
   CHECK(rows.back().count == 1 + workers * per_worker && rows.back().sum == 7 * rows.back().count);
   CHECK(snapshot.accepted_observations == static_cast<uint64_t>(rows.back().count + 3));
@@ -105,9 +107,9 @@ void ConcurrentAdmissionAndUpdates() {
 void ReportsAcrossRotationAndDiscard() {
   StatsCounters stats;
   WindowManager windows(1, stats);
-  ObservationIngress ingress(stats);
-  ingress.Cut(ObservationIngress::Phase::recording, windows);
-  windows.Rotate(0);
+  ObservationIngress ingress(1, kDefaultSpscRingCapacity, stats);
+  ingress.Drain(ObservationIngress::Phase::warming, windows);
+  ingress.Rotate(0, windows);
   const SeriesKey key{"hot", {}};
   constexpr int workers = 4;
   constexpr int per_worker = 4'000;
@@ -123,22 +125,83 @@ void ReportsAcrossRotationAndDiscard() {
   while (ready != workers) std::this_thread::yield();
   int64_t flushed = 0;
   auto rotate = [&](int64_t boundary) {
-    ingress.Cut(ObservationIngress::Phase::recording, windows);
-    for (const auto& row : windows.Rotate(boundary)) {
+    ingress.Drain(ObservationIngress::Phase::recording, windows);
+    for (const auto& row : ingress.Rotate(boundary, windows)) {
       CHECK(row.key == key && row.sum == row.count * 7);
       flushed += row.count;
     }
   };
   for (int i = 1; i < 30; ++i) {
     if (i % 2 == 0) {
-      ingress.Cut(ObservationIngress::Phase::recovering, windows);
+      ingress.Drain(ObservationIngress::Phase::recovering, windows);
       windows.Discard();
     }
     rotate(i * 60'000);
   }
   for (auto& thread : threads) thread.join();
   rotate(30 * 60'000);
-  CHECK(flushed + stats.Snapshot().dropped_partial_window_observations == workers * per_worker);
+  auto snapshot = stats.Snapshot();
+  ingress.SnapshotIngressStats(snapshot);
+  CHECK(snapshot.dropped_queue_full_observations == 0);
+  CHECK(flushed + snapshot.dropped_partial_window_observations == workers * per_worker);
+}
+
+void HandleAndLegacyShareSeriesSlot() {
+  StatsCounters stats;
+  WindowManager windows(4, stats);
+  ObservationIngress ingress(4, 16, stats);
+  ingress.Rotate(60'000, windows);
+
+  SeriesHandle h{};
+  CHECK_OK(ingress.RegisterSeries("mem_mb", {"node1"}, &h));
+  std::shared_ptr<SpscRing> ring;
+  CHECK_OK(ingress.AttachRing(&ring));
+
+  // Push via handle and legacy Push for the exact same (metric, tags): must merge into one row.
+  CHECK(ring->TryPush(h.id, 128));
+  CHECK(ring->TryPush(h.id, 256));
+  CHECK(ingress.Push(512, "mem_mb", {"node1"}));
+  ring->Retire();
+
+  ingress.Drain(ObservationIngress::Phase::recording, windows);
+  const auto rows = ingress.Rotate(120'000, windows);
+  CHECK(rows.size() == 1);
+  CHECK(rows[0].key.metric_name == "mem_mb" && rows[0].key.tags[0] == "node1");
+  CHECK(rows[0].count == 3 && rows[0].sum == 128 + 256 + 512);
+  CHECK(rows[0].min == 128 && rows[0].max == 512);
+}
+
+void ConcurrentDynamicRegistrationWhileDraining() {
+  StatsCounters stats;
+  WindowManager windows(512, stats);
+  ObservationIngress ingress(512, kDefaultSpscRingCapacity, stats);
+  ingress.Rotate(60'000, windows);
+
+  std::atomic<bool> done{false};
+  constexpr int workers = 4;
+  constexpr int keys_per_worker = 64;
+  std::thread consumer([&] {
+    while (!done.load(std::memory_order_acquire)) {
+      ingress.Drain(ObservationIngress::Phase::recording, windows);
+    }
+    ingress.Drain(ObservationIngress::Phase::recording, windows);
+  });
+
+  std::vector<std::thread> producers;
+  for (int w = 0; w < workers; ++w) {
+    producers.emplace_back([&, w] {
+      for (int k = 0; k < keys_per_worker; ++k) {
+        CHECK(ingress.Push(5, "dyn_" + std::to_string(w) + "_" + std::to_string(k), {"t"}));
+      }
+    });
+  }
+  for (auto& t : producers) t.join();
+  done.store(true, std::memory_order_release);
+  consumer.join();
+
+  const auto rows = ingress.Rotate(120'000, windows);
+  CHECK(rows.size() == workers * keys_per_worker);
+  CHECK(stats.Snapshot().accepted_observations == workers * keys_per_worker);
 }
 
 }  // namespace
@@ -148,4 +211,6 @@ int main() {
   WindowAdmissionAndDiscard();
   ConcurrentAdmissionAndUpdates();
   ReportsAcrossRotationAndDiscard();
+  HandleAndLegacyShareSeriesSlot();
+  ConcurrentDynamicRegistrationWhileDraining();
 }

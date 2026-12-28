@@ -83,7 +83,20 @@ C++ 同栈基线、已接受候选和最终版各取 120 次服务端采样。�
 
 ## 环境与复核
 
-- **机器与版本**　macOS 26.5、arm64、18 个逻辑核、48 GiB 内存。Apple Clang 21.0.0（C++17 Release）。演示栈运行 Docker Engine 29.5.3 和 ClickHouse 26.7.5.10。Rust 使用同机 Linux/arm64 的官方 Rust 1.100.1 Bookworm 镜像，以 Release 模式构建。
+### 测试硬件与基础环境
+
+| 项目 | 规格 |
+| :--- | :--- |
+| **机型** | MacBook Pro（16-inch, M5 Max），标识符 `Mac17,6` |
+| **芯片与架构** | Apple M5 Max（`arm64`） |
+| **CPU 核心拓扑** | 18 物理核 / 18 逻辑核：`6` 个 Super 核（1 簇）+ `12` 个 Performance 核（2 簇，每簇 6 核） |
+| **CPU 频率（DVFS）** | Super 核：`1.308–4.608 GHz`（20 档）；Performance 核：`1.344–4.380 GHz`（15 档） |
+| **缓存层级** | Super 核：L1i `192 KiB` / L1d `128 KiB` / 簇共享 L2 `16 MiB`；Performance 核：L1i `128 KiB` / L1d `64 KiB` / 簇共享 L2 `8 MiB` |
+| **缓存行 / 页大小** | 缓存行 `128 B`；内存页 `16 KiB` |
+| **硬件计时器频率** | `24 MHz`（`hw.tbfrequency = 24,000,000 Hz`，单 tick `41.67 ns`） |
+| **内存** | `48 GiB` 统一内存（LPDDR5） |
+| **操作系统与工具链** | macOS 26.5（`25F71`）；Apple Clang 21.0.0（C++17 Release `-O3 -DNDEBUG`）；Docker Engine 29.5.3；ClickHouse 26.7.5.10；Rust 1.100.1 Bookworm（Linux/arm64 Release） |
+
 - **源码与负载**　C++ 原报告基线使用基于修订 `a2983e218940` 的工作区。C++ 构建包含当时已有的 HTTP JSON 缓冲区预分配改动，`cpp/src/http_writer.cpp` 的 SHA-256 前缀为 `26b4d9367715`。每个程序使用一个 reporter，20 个生产者共用 10 ms 节拍，每个生产者每拍目标 500 次调用。完整分钟统计跳过启动预热，覆盖三个标签组合。Rust 最终验收轮使用 `APP_ENV=cpu20-verified`。[C++ 入口](../cpp/tests/traffic.cpp) · [Rust 入口](../rust/examples/traffic.rs)
 - **本机复测**　按启动指南运行测试栈，将所选程序的 `--qps` 或 `-qps` 设为 `1000000`，为每次运行设置唯一的 `APP_ENV`。下方 SQL 在各自的 ClickHouse 栈上执行，复测时替换对应的 `env`。演示栈 Grafana 的 **QPS** 面板已逐分钟核对，C++ 原报告基线两个窗口的成功和失败曲线分别与 ClickHouse 原数一致。[启动与压测命令](../README.md#local-load-test-with-grafana) · [C++ 看板回放](http://localhost:3001/d/report-api/report-api-metrics?from=1796724060000&to=1796724179999&timezone=Asia%2FShanghai&var-env=62656E63682D32303236313230382D303935375A2D6337696D70752D637070)
 

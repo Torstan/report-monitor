@@ -1,58 +1,73 @@
 #include "window_manager.h"
 
 #include <algorithm>
+#include <new>
 
 namespace report_api::detail {
 
-void WindowManager::Record(const SeriesKey& key, const int64_t* first, const int64_t* last) {
-    auto found = series_.find(key);
-    if (found == series_.end()) {
-        if (series_.size() == max_active_series_) {
-            stats_.dropped_new_series.fetch_add(last - first);
+void WindowManager::Record(uint32_t series_id, int64_t value) {
+    if (series_id >= slots_.size()) {
+        try {
+            slots_.resize(static_cast<size_t>(series_id) + 1);
+        } catch (const std::bad_alloc&) {
+            stats_.dropped_observations.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        while (found == series_.end()) {
-            try {
-                found = series_.try_emplace(key).first;
-            } catch (const std::bad_alloc&) {
-                // A failed admission drops this sample. The next sample can still admit the key.
-                ++stats_.dropped_observations;
-                if (++first == last) return;
-            }
+    }
+    auto& slot = slots_[series_id];
+    if (!slot) {
+        if (active_ids_.size() >= max_active_series_) {
+            stats_.dropped_new_series.fetch_add(1, std::memory_order_relaxed);
+            return;
         }
-        stats_.active_series.store(series_.size());
+        try {
+            slot = std::make_unique<Accumulator>();
+            active_ids_.push_back(series_id);
+        } catch (const std::bad_alloc&) {
+            slot.reset();
+            stats_.dropped_observations.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        stats_.active_series.store(static_cast<int64_t>(active_ids_.size()), std::memory_order_relaxed);
     }
-    uint64_t accepted = 0, overflows = 0, sum_overflows = 0;
-    for (auto value = first; value != last; ++value) {
-        const auto result = found->second.Observe(*value);
-        accepted += result.recorded;
-        overflows += result.overflow;
-        sum_overflows += result.sum_overflow;
+    const auto result = slot->Observe(value);
+    if (result.recorded) {
+        stats_.accepted_observations.fetch_add(1, std::memory_order_relaxed);
+        if (result.overflow) stats_.histogram_overflows.fetch_add(1, std::memory_order_relaxed);
+        if (result.sum_overflow) stats_.sum_overflows.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        stats_.dropped_observations.fetch_add(1, std::memory_order_relaxed);
     }
-    stats_.accepted_observations.fetch_add(accepted);
-    const auto dropped = static_cast<uint64_t>(last - first) - accepted;
-    if (dropped) stats_.dropped_observations.fetch_add(dropped);
-    if (overflows) stats_.histogram_overflows.fetch_add(overflows);
-    if (sum_overflows) stats_.sum_overflows.fetch_add(sum_overflows);
 }
 
-std::vector<MetricRow> WindowManager::Rotate(int64_t boundary_ms_utc) {
+std::vector<MetricRow> WindowManager::Rotate(int64_t boundary_ms_utc,
+                                             const std::vector<SeriesKey>& keys) {
     std::vector<MetricRow> rows;
-    rows.reserve(series_.size());
-    for (const auto& [key, series] : series_) rows.push_back(series.Snapshot(key, timestamp_ms_utc_));
+    rows.reserve(active_ids_.size());
+    for (uint32_t id : active_ids_) {
+        if (id < keys.size() && slots_[id]) {
+            rows.push_back(slots_[id]->Snapshot(keys[id], timestamp_ms_utc_));
+        }
+        slots_[id].reset();
+    }
+    active_ids_.clear();
     std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.key < b.key; });
-    series_.clear();
-    stats_.active_series.store(0);
+    stats_.active_series.store(0, std::memory_order_relaxed);
     timestamp_ms_utc_ = boundary_ms_utc;
     return rows;
 }
 
 void WindowManager::Discard() {
     uint64_t count = 0;
-    for (const auto& entry : series_) count += entry.second.Count();
-    stats_.dropped_partial_window_observations.fetch_add(count);
-    decltype(series_){}.swap(series_);
-    stats_.active_series.store(0);
+    for (uint32_t id : active_ids_) {
+        if (slots_[id]) {
+            count += static_cast<uint64_t>(slots_[id]->Count());
+            slots_[id].reset();
+        }
+    }
+    active_ids_.clear();
+    stats_.dropped_partial_window_observations.fetch_add(count, std::memory_order_relaxed);
+    stats_.active_series.store(0, std::memory_order_relaxed);
 }
 
 }  // namespace report_api::detail
