@@ -8,11 +8,12 @@
 
 namespace report_api::detail {
 
+// Collector and delivery counters. Ring-local dropped_queue_full_observations and
+// ThreadRecorder invalid_intervals are overlaid by ObservationIngress::SnapshotIngressStats.
 class StatsCounters {
 public:
     std::atomic<uint64_t> accepted_observations{0}, dropped_partial_window_observations{0};
     std::atomic<uint64_t> invalid_intervals{0}, dropped_new_series{0}, dropped_observations{0};
-    std::atomic<uint64_t> dropped_queue_full_observations{0};
     std::atomic<uint64_t> histogram_overflows{0}, sum_overflows{0};
     std::atomic<int64_t> active_series{0}, pending_batches{0}, pending_rows{0};
     std::atomic<uint64_t> dropped_batches{0}, dropped_rows{0};
@@ -37,7 +38,6 @@ public:
         stats.invalid_intervals = invalid_intervals.load();
         stats.dropped_new_series = dropped_new_series.load();
         stats.dropped_observations = dropped_observations.load();
-        stats.dropped_queue_full_observations = dropped_queue_full_observations.load();
         stats.histogram_overflows = histogram_overflows.load();
         stats.sum_overflows = sum_overflows.load();
         stats.active_series = active_series.load();

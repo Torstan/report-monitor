@@ -2,8 +2,7 @@
 #include "test_support.h"
 
 #include <atomic>
-#include <cerrno>
-#include <cstdlib>
+#include <sys/resource.h>
 #include <thread>
 
 using namespace std::chrono_literals;
@@ -67,7 +66,10 @@ int main() {
     limited.max_active_series = 2;
     limited.spsc_ring_capacity = 64;
     limited.collector_poll_interval = 50us;
-    limited.lock_ring_memory = true;
+    struct rlimit memlock_limit {};
+    const bool can_mlock =
+        (::getrlimit(RLIMIT_MEMLOCK, &memlock_limit) == 0 && memlock_limit.rlim_cur >= 65536);
+    limited.lock_ring_memory = can_mlock;
     const auto main_tid = std::this_thread::get_id();
     std::atomic<int> collector_inits{0}, sender_inits{0};
     limited.worker_thread_init = [&](WorkerRole role) {
@@ -118,7 +120,9 @@ int main() {
     CHECK(!moved.Record(h1, -1));
     CHECK(!moved.Record(h1, 10));
     reporter->Report(-1, "after-close");
+    reporter->Report(10, "after-close-new-key");
     CHECK(reporter->Stats().invalid_intervals == 2);
+    CHECK(reporter->Stats().dropped_new_series == 0);
 
     // ThreadRecorder destroyed after Reporter must remain memory-safe.
     reporter.reset();

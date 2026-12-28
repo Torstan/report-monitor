@@ -204,6 +204,66 @@ void ConcurrentDynamicRegistrationWhileDraining() {
   CHECK(stats.Snapshot().accepted_observations == workers * keys_per_worker);
 }
 
+void DynamicIdReclamationAcrossWindows() {
+  StatsCounters stats;
+  WindowManager windows(4, stats);
+  // registry_capacity_ = max(4 * 4, 1024) = 1024. Submit 1,200 unique dynamic keys across
+  // 300 windows (4 per window) to prove inactive dynamic IDs are reclaimed and reused.
+  ObservationIngress ingress(4, kDefaultSpscRingCapacity, stats);
+  ingress.Rotate(60'000, windows);
+
+  int64_t ts = 60'000;
+  for (int w = 0; w < 300; ++w) {
+    for (int k = 0; k < 4; ++k) {
+      CHECK(ingress.Push(10 + k, "dyn_w" + std::to_string(w) + "_k" + std::to_string(k), {"v"}));
+    }
+    ingress.Drain(ObservationIngress::Phase::recording, windows);
+    ts += 60'000;
+    const auto rows = ingress.Rotate(ts, windows);
+    CHECK(rows.size() == 4);
+  }
+  auto snapshot = stats.Snapshot();
+  ingress.SnapshotIngressStats(snapshot);
+  CHECK(snapshot.accepted_observations == 300 * 4);
+  CHECK(snapshot.dropped_new_series == 0);
+}
+
+void PinnedHandlesProtectedFromDynamicFlood() {
+  StatsCounters stats;
+  WindowManager windows(4, stats);
+  ObservationIngress ingress(4, kDefaultSpscRingCapacity, stats);
+  ingress.Rotate(60'000, windows);
+
+  SeriesHandle h1{}, h2{};
+  CHECK_OK(ingress.RegisterSeries("pinned_a", {"p"}, &h1));
+  CHECK_OK(ingress.RegisterSeries("pinned_b", {"p"}, &h2));
+  std::shared_ptr<SpscRing> ring;
+  CHECK_OK(ingress.AttachRing(&ring));
+
+  // Flood 10 dynamic Report() keys before pinned handles submit: only 2 dynamic slots may be used.
+  for (int i = 0; i < 10; ++i) {
+    CHECK(ingress.Push(1, "noise_" + std::to_string(i), {"d"}));
+  }
+  ingress.Drain(ObservationIngress::Phase::recording, windows);
+  CHECK(stats.Snapshot().active_series == 2);
+  CHECK(stats.Snapshot().dropped_new_series == 8);
+
+  // Both pre-registered pinned handles must still be admitted cleanly.
+  CHECK(ring->TryPush(h1.id, 100));
+  CHECK(ring->TryPush(h2.id, 200));
+  ring->Retire();
+  ingress.Drain(ObservationIngress::Phase::recording, windows);
+
+  const auto rows = ingress.Rotate(120'000, windows);
+  CHECK(rows.size() == 4);
+  bool saw_a = false, saw_b = false;
+  for (const auto& r : rows) {
+    if (r.key.metric_name == "pinned_a" && r.sum == 100) saw_a = true;
+    if (r.key.metric_name == "pinned_b" && r.sum == 200) saw_b = true;
+  }
+  CHECK(saw_a && saw_b);
+}
+
 }  // namespace
 
 int main() {
@@ -213,4 +273,6 @@ int main() {
   ReportsAcrossRotationAndDiscard();
   HandleAndLegacyShareSeriesSlot();
   ConcurrentDynamicRegistrationWhileDraining();
+  DynamicIdReclamationAcrossWindows();
+  PinnedHandlesProtectedFromDynamicFlood();
 }

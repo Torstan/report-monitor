@@ -150,13 +150,17 @@ instance is owned by a single producing thread and retires its ring safely on
 destruction.
 
 For low-latency deployments (sub-microsecond tail targets), set
-`Config::lock_ring_memory = true` (pins ring pages with `mlock`; fails
-`CreateThreadRecorder` explicitly if `RLIMIT_MEMLOCK` is insufficient) and use
-`Config::worker_thread_init` to bind `WorkerRole::kCollector` and
-`WorkerRole::kSender` onto dedicated housekeeping CPU cores separate from
-isolated application cores (on Linux: `isolcpus`, `nohz_full`, `rcu_nocbs`, IRQ
-migration off application cores, and `mlockall`). Avoid placing the collector on
-throttled/background QoS classes, which increase cross-cluster coherence stalls.
+`Config::lock_ring_memory = true` (pins page-aligned ring storage with `mlock`;
+fails `CreateThreadRecorder` explicitly if `RLIMIT_MEMLOCK` is insufficient, and
+counts drops in `dropped_observations` without repeated allocation retries on
+legacy `Report()`) and use `Config::worker_thread_init` to bind
+`WorkerRole::kCollector` and `WorkerRole::kSender` onto dedicated housekeeping
+CPU cores separate from isolated application cores (on Linux: `isolcpus`,
+`nohz_full`, `rcu_nocbs`, IRQ migration off application cores, and `mlockall`).
+Avoid placing the collector on throttled/background QoS classes, which increase
+cross-cluster coherence stalls. Legacy `Report()` thread-local ring bindings are
+reclaimed when the thread attaches to a newer reporter or exits; explicit
+`ThreadRecorder` instances retire their rings immediately on destruction.
 The HTTP base URL can include a path prefix. HTTPS verifies the server
 certificate and hostname. Dial and request budgets default to five seconds.
 

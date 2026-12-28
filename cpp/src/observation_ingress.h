@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -16,10 +17,12 @@ namespace report_api::detail {
 
 struct alignas(16) Sample {
     uint32_t series_id;
-    uint32_t reserved;
+    // 0 = pinned SeriesHandle (never reclaimed); >0 = dynamic Report() generation tag.
+    uint32_t generation;
     int64_t value;
 };
 static_assert(sizeof(Sample) == 16, "Sample must remain 16 bytes");
+static_assert(std::is_trivial_v<Sample>, "Sample must remain trivial POD");
 
 // Single-producer, single-consumer bounded lock-free ring buffer.
 // Producer hot path executes zero locks, zero heap allocations, zero syscalls and zero atomic RMWs.
@@ -33,11 +36,11 @@ public:
     SpscRing(const SpscRing&) = delete;
     SpscRing& operator=(const SpscRing&) = delete;
 
-    // Cold-path page pinning (mlock) for ultra-low-latency trading workloads.
+    // Cold-path page pinning (mlock) over page-aligned, exclusively owned ring storage.
     Status LockMemory();
 
     // Wait-free producer hot path: all hot metadata lives in a single L1 cache line.
-    bool TryPush(uint32_t series_id, int64_t value) noexcept {
+    bool TryPush(uint32_t series_id, int64_t value, uint32_t generation = 0) noexcept {
         if (__builtin_expect(prod_.closed->load(std::memory_order_relaxed), 0)) return false;
         if (__builtin_expect(series_id == SeriesHandle::kInvalidId, 0)) return false;
         if (__builtin_expect(value < 0, 0)) {
@@ -54,7 +57,7 @@ public:
                 return false;
             }
         }
-        prod_.slots[w & prod_.mask] = Sample{series_id, 0, value};
+        prod_.slots[w & prod_.mask] = Sample{series_id, generation, value};
         prod_.write_idx.store(w + 1, std::memory_order_release);
         return true;
     }
@@ -66,7 +69,7 @@ public:
         const uint64_t w = prod_.write_idx.load(std::memory_order_acquire);
         const size_t avail = static_cast<size_t>(w - r);
         if (avail == 0) return 0;
-        const Sample* slots = slots_.data();
+        const Sample* slots = slots_;
         const size_t mask = mask_;
         for (size_t i = 0; i < avail; ++i) {
             fn(slots[(r + i) & mask]);
@@ -89,7 +92,6 @@ public:
     uint64_t Invalid() const noexcept {
         return prod_.local_invalid.load(std::memory_order_relaxed);
     }
-    size_t Capacity() const noexcept { return capacity_; }
 
 private:
     static constexpr size_t kCacheLine = 256;
@@ -112,11 +114,11 @@ private:
 
     ProducerState prod_;
     ConsumerState cons_;
-    const size_t capacity_;
     const size_t mask_;
+    Sample* slots_ = nullptr;
+    size_t alloc_bytes_ = 0;
     bool memory_locked_ = false;
     std::shared_ptr<const std::atomic<bool>> closed_owner_;
-    std::vector<Sample> slots_;
 };
 
 // Unified lock-free SPSC ingress and series registry shared by ThreadRecorder::Record
@@ -152,9 +154,24 @@ public:
     void SnapshotIngressStats(ReporterStats& out) const;
 
 private:
-    uint32_t ResolveOrRegisterDynamic(std::string_view metric_name, const Tags& tags);
+    struct SlotMeta {
+        SeriesKey key;
+        uint32_t generation = 0;
+        bool pinned = false;
+        bool allocated = false;
+    };
+
+    struct ResolvedId {
+        uint32_t id = SeriesHandle::kInvalidId;
+        uint32_t generation = 0;
+    };
+
+    // Must hold registry_mu_. Strong exception guarantee on std::bad_alloc.
+    ResolvedId AllocateSlotLocked(SeriesKey&& key, bool pin);
+    ResolvedId ResolveOrRegisterDynamic(std::string_view metric_name, const Tags& tags);
+    void ReclaimInactiveDynamic(const std::vector<uint32_t>& active_in_closed_window);
     void SyncPendingRings();
-    void SyncCollectorKeys();
+    void SyncCollectorMeta();
 
     const uint64_t instance_id_;
     const size_t max_active_series_;
@@ -166,14 +183,22 @@ private:
 
     // Cold-path series registry (protected by registry_mu_).
     std::mutex registry_mu_;
-    std::vector<SeriesKey> keys_;
-    std::vector<uint8_t> pinned_;
+    std::vector<SlotMeta> registry_;
+    std::vector<uint32_t> free_ids_;
     size_t pinned_count_ = 0;
     std::unordered_map<SeriesKey, uint32_t, SeriesKeyHash> key_to_id_;
-    std::atomic<size_t> key_count_{0};
+    // Bumped on any registry_ mutation; collector checks acquire before touching registry_mu_.
+    std::atomic<uint64_t> registry_version_{0};
+    // Bumped only when dynamic IDs are reclaimed; invalidates thread-local legacy key caches.
+    std::atomic<uint64_t> reclaim_epoch_{1};
 
-    // Collector-only mirror of keys_ (zero locks in steady state).
+    // Collector-only mirror of registry_ (zero locks in steady state).
+    uint64_t collector_version_ = 0;
+    size_t collector_pinned_count_ = 0;
     std::vector<SeriesKey> collector_keys_;
+    std::vector<uint32_t> collector_generations_;
+    std::vector<uint8_t> collector_flags_;  // bit 0 = allocated, bit 1 = pinned
+    std::vector<uint8_t> active_bitmap_;    // scratch bitmap used during Rotate reclamation
 
     // Ring ownership list (protected by rings_mu_ on attach, retirement cleanup and Stats()).
     mutable std::mutex rings_mu_;
