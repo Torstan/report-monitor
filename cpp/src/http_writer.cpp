@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdlib>
 #include <pthread.h>
 #include <climits>
@@ -22,6 +23,12 @@ void ReleaseRuntime() {
     pthread_mutex_lock(&runtime_mutex);
     if (--runtime_users == 0) curl_global_cleanup();
     pthread_mutex_unlock(&runtime_mutex);
+}
+
+void AppendInt(std::string& out, int64_t value) {
+    char buf[24];
+    const auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value);
+    if (ec == std::errc{}) out.append(buf, static_cast<size_t>(ptr - buf));
 }
 
 void Quoted(std::string& out, std::string_view value) {
@@ -71,15 +78,16 @@ std::string Encode(const PendingBatch& batch, const std::string& ns, const std::
             if (i) body += ',';
             Quoted(body, row.key.tags[i]);
         }
-        body += R"(],"sum":)" + std::to_string(row.sum);
-        body += R"(,"count":)" + std::to_string(row.count);
-        body += R"(,"min":)" + std::to_string(row.min);
-        body += R"(,"p50":)" + std::to_string(row.p50);
-        body += R"(,"p99":)" + std::to_string(row.p99);
-        body += R"(,"p995":)" + std::to_string(row.p995);
-        body += R"(,"max":)" + std::to_string(row.max);
-        body += R"(,"histogram_overflow_count":)" + std::to_string(row.histogram_overflow_count);
-        body += R"(,"timestamp_ms_utc":)" + std::to_string(row.timestamp_ms_utc) + '}';
+        body += R"(],"sum":)"; AppendInt(body, row.sum);
+        body += R"(,"count":)"; AppendInt(body, row.count);
+        body += R"(,"min":)"; AppendInt(body, row.min);
+        body += R"(,"p50":)"; AppendInt(body, row.p50);
+        body += R"(,"p99":)"; AppendInt(body, row.p99);
+        body += R"(,"p995":)"; AppendInt(body, row.p995);
+        body += R"(,"max":)"; AppendInt(body, row.max);
+        body += R"(,"histogram_overflow_count":)"; AppendInt(body, row.histogram_overflow_count);
+        body += R"(,"timestamp_ms_utc":)"; AppendInt(body, row.timestamp_ms_utc);
+        body += '}';
     }
     body += "]}";
     return body;

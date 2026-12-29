@@ -197,8 +197,8 @@ private:
     size_t collector_pinned_count_ = 0;
     std::vector<SeriesKey> collector_keys_;
     std::vector<uint32_t> collector_generations_;
-    std::vector<uint8_t> collector_flags_;  // bit 0 = allocated, bit 1 = pinned
-    std::vector<uint8_t> active_bitmap_;    // scratch bitmap used during Rotate reclamation
+    std::vector<uint8_t> collector_flags_;          // bit 0 = allocated, bit 1 = pinned, bit 2 = active
+    std::vector<uint32_t> collector_active_ids_;    // reusable scratch buffer swapped with WindowManager
 
     // Ring ownership list (protected by rings_mu_ on attach, retirement cleanup and Stats()).
     mutable std::mutex rings_mu_;

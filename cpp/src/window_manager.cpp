@@ -59,9 +59,11 @@ std::vector<MetricRow> WindowManager::Rotate(int64_t boundary_ms_utc,
         slots_[id].reset();
     }
     if (active_out) {
-        *active_out = active_ids_;
+        active_out->clear();
+        active_out->swap(active_ids_);
+    } else {
+        active_ids_.clear();
     }
-    active_ids_.clear();
     dynamic_active_count_ = 0;
     std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.key < b.key; });
     stats_.active_series.store(0, std::memory_order_relaxed);

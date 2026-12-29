@@ -612,19 +612,19 @@ impl Drop for ObservationIngress {
     }
 }
 
-/// Collector-exclusive mirror state (single-consumer ownership enforced by Rust without locks).
-pub(crate) struct CollectorState {
+/// Collector-exclusive metadata mirror (separated from `rings` so `drain` borrows both
+/// disjointly without cloning/dropping `Arc<SpscRing>` on every poll cycle).
+struct CollectorMeta {
     version: u64,
     pinned_count: usize,
     keys: Vec<SeriesKey>,
     generations: Vec<u32>,
     flags: Vec<u8>,
     active_ids_scratch: Vec<u32>,
-    rings: Vec<Arc<SpscRing>>,
 }
 
-impl CollectorState {
-    pub fn new() -> Self {
+impl CollectorMeta {
+    fn new() -> Self {
         Self {
             version: 0,
             pinned_count: 0,
@@ -632,20 +632,10 @@ impl CollectorState {
             generations: Vec::new(),
             flags: Vec::new(),
             active_ids_scratch: Vec::new(),
-            rings: Vec::new(),
         }
     }
 
-    fn sync_pending_rings(&mut self, ingress: &ObservationIngress) {
-        if !ingress.has_pending_rings.load(Acquire) {
-            return;
-        }
-        let mut rings = ingress.rings.lock().unwrap();
-        self.rings.append(&mut rings.pending_rings);
-        ingress.has_pending_rings.store(false, Relaxed);
-    }
-
-    fn sync_meta(&mut self, ingress: &ObservationIngress, windows: &mut WindowManager) {
+    fn sync(&mut self, ingress: &ObservationIngress, windows: &mut WindowManager) {
         let version = ingress.registry_version.load(Acquire);
         if version == self.version {
             return;
@@ -689,64 +679,6 @@ impl CollectorState {
             (f & FLAG_PINNED) != 0
         } else {
             (f & FLAG_ALLOCATED) != 0 && self.generations[idx] == generation
-        }
-    }
-
-    pub fn drain(
-        &mut self,
-        ingress: &ObservationIngress,
-        phase: Phase,
-        windows: &mut WindowManager,
-    ) {
-        self.sync_pending_rings(ingress);
-        self.sync_meta(ingress, windows);
-
-        let mut recovering_dropped = 0u64;
-        let mut i = 0;
-        while i < self.rings.len() {
-            let ring = Arc::clone(&self.rings[i]);
-            match phase {
-                Phase::Recording => {
-                    ring.drain(|series_id, generation, value| {
-                        if !self.matches_sample(series_id, generation) {
-                            self.sync_meta(ingress, windows);
-                        }
-                        if self.matches_sample(series_id, generation) {
-                            let is_pinned = (self.flags[series_id as usize] & FLAG_PINNED) != 0;
-                            windows.record(series_id, value, is_pinned, self.pinned_count);
-                        } else if generation != 0 {
-                            ingress.stats.dropped_observations.fetch_add(1, Relaxed);
-                        }
-                    });
-                }
-                Phase::Recovering => {
-                    recovering_dropped += ring.drain(|_, _, _| {}) as u64;
-                }
-                Phase::Warming | Phase::Stopped => {
-                    ring.drain(|_, _, _| {});
-                }
-            }
-
-            if ring.retired() && ring.empty() {
-                let dropped = ring.dropped_full();
-                let invalid = ring.invalid();
-                {
-                    let mut rings = ingress.rings.lock().unwrap();
-                    rings.retired_dropped_full += dropped;
-                    rings.retired_invalid += invalid;
-                    rings.all_rings.retain(|r| !Arc::ptr_eq(r, &ring));
-                }
-                self.rings.swap_remove(i);
-            } else {
-                i += 1;
-            }
-        }
-
-        if recovering_dropped > 0 {
-            ingress
-                .stats
-                .dropped_partial_window_observations
-                .fetch_add(recovering_dropped, Relaxed);
         }
     }
 
@@ -812,7 +744,91 @@ impl CollectorState {
             }
         }
         if reclaimed {
-            self.sync_meta(ingress, windows);
+            self.sync(ingress, windows);
+        }
+    }
+}
+
+/// Collector-exclusive mirror state (single-consumer ownership enforced by Rust without locks).
+pub(crate) struct CollectorState {
+    meta: CollectorMeta,
+    rings: Vec<Arc<SpscRing>>,
+}
+
+impl CollectorState {
+    pub fn new() -> Self {
+        Self {
+            meta: CollectorMeta::new(),
+            rings: Vec::new(),
+        }
+    }
+
+    fn sync_pending_rings(&mut self, ingress: &ObservationIngress) {
+        if !ingress.has_pending_rings.load(Acquire) {
+            return;
+        }
+        let mut rings = ingress.rings.lock().unwrap();
+        self.rings.append(&mut rings.pending_rings);
+        ingress.has_pending_rings.store(false, Relaxed);
+    }
+
+    pub fn drain(
+        &mut self,
+        ingress: &ObservationIngress,
+        phase: Phase,
+        windows: &mut WindowManager,
+    ) {
+        self.sync_pending_rings(ingress);
+        self.meta.sync(ingress, windows);
+
+        let mut recovering_dropped = 0u64;
+        let mut i = 0;
+        while i < self.rings.len() {
+            let retired_and_empty = {
+                let ring = &self.rings[i];
+                let meta = &mut self.meta;
+                match phase {
+                    Phase::Recording => {
+                        ring.drain(|series_id, generation, value| {
+                            if !meta.matches_sample(series_id, generation) {
+                                meta.sync(ingress, windows);
+                            }
+                            if meta.matches_sample(series_id, generation) {
+                                let is_pinned = (meta.flags[series_id as usize] & FLAG_PINNED) != 0;
+                                windows.record(series_id, value, is_pinned, meta.pinned_count);
+                            } else if generation != 0 {
+                                ingress.stats.dropped_observations.fetch_add(1, Relaxed);
+                            }
+                        });
+                    }
+                    Phase::Recovering => {
+                        recovering_dropped += ring.drain(|_, _, _| {}) as u64;
+                    }
+                    Phase::Warming | Phase::Stopped => {
+                        ring.drain(|_, _, _| {});
+                    }
+                }
+                ring.retired() && ring.empty()
+            };
+
+            if retired_and_empty {
+                let ring = self.rings.swap_remove(i);
+                let dropped = ring.dropped_full();
+                let invalid = ring.invalid();
+                let mut rings = ingress.rings.lock().unwrap();
+                rings.retired_dropped_full += dropped;
+                rings.retired_invalid += invalid;
+                rings.all_rings.retain(|r| !Arc::ptr_eq(r, &ring));
+            } else {
+                i += 1;
+            }
+        }
+
+        if recovering_dropped > 0 {
+            ingress
+                .stats
+                .dropped_partial_window_observations
+                .fetch_add(recovering_dropped, Relaxed);
         }
     }
 
@@ -823,10 +839,14 @@ impl CollectorState {
         windows: &mut WindowManager,
         reclaim_dynamic: bool,
     ) -> Vec<MetricRow> {
-        self.sync_meta(ingress, windows);
-        let rows = windows.rotate(boundary_ms, &self.keys, Some(&mut self.active_ids_scratch));
+        self.meta.sync(ingress, windows);
+        let rows = windows.rotate(
+            boundary_ms,
+            &self.meta.keys,
+            Some(&mut self.meta.active_ids_scratch),
+        );
         if reclaim_dynamic {
-            self.reclaim_inactive_dynamic(ingress, windows);
+            self.meta.reclaim_inactive_dynamic(ingress, windows);
         }
         rows
     }

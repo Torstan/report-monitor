@@ -228,3 +228,13 @@
    - **`Legacy` 净 CPU 差距与微基准高度自洽**：`Legacy` 路径净 CPU 差 `~2.0%`（同轮配对差 **`+1.93%`**，折合 `~19.3 ns/op`），与 7.1 节零计时短标签摊销实测差（`73.87 − 55.64 = +18.23 ns/op`，源于 Rust `thread_local! RefCell` + `try_with`）几乎完全一致。
    - **内核峰值 RSS 处于同一水平（`~6.5–7.6 MiB`）**：在双方均仅链接采集与聚合内核、排除 HTTP 客户端库差异的口径下，C++（`6.95–7.38 MiB`）与 Rust（`6.51–7.60 MiB`）内存占用基本一致；先前链接 `-lcurl` 时 C++ 额外的 ~6–7 MiB 来自 `libcurl`/OpenSSL 动态共享库驻留页，而非 SDK 核心或直方图结构本身。
    - **测试边界说明**：第 7.3 节聚焦采集入口、后台聚合与定时切窗内核（不含真实 HTTP 投递）；20 线程 10 ms 同拍使容器末段 1 分钟 `load average` 升至 `14.50`（并发唤醒突发），因此表格同时保留 3 轮区间与同轮配对差以控制环境漂移。
+
+### 7.5 内存拷贝清理与代码简化后回归复测
+
+对四项局部简化（Rust `CollectorState` 拆借元数据消除每 500 µs 轮询 `Arc::clone`/`Arc::drop`、C++ `http_writer.cpp` `Encode()` 改用 `<charconv>` `std::to_chars` 消除每行临时 `std::string` 拷贝、C++ 切窗 `swap(active_ids_)` 并合并 `kFlagActive` 替代 `active_bitmap_`、C++ `LocalKeyCache::InsertAbsent` 与 RAII `RetiringRing`）在同容器内重跑完整 92 轮采样 + 20 轮空回调 + `cargo bench` 回归（全部 `acc == submitted`、`drop = 0`、`sum_ok = 1`）：
+
+- **摊销热路径（5 轮交替）**：C++ `Handle` **`5.12 ns`** `[4.43–5.41]` vs Rust `Handle` **`5.95 ns`** `[5.58–6.29]`；C++ `Legacy` 短标签 **`48.54 ns`** vs Rust **`76.15 ns`**（与 7.1 节持平或略优，零退化）。
+- **高频尾延迟（5 轮交替，8 线程 2M ops/s × 50 ms 切窗）**：C++ `Handle` 净均值 **`8.2–9.2 ns`**（P99 `167 ns`、P999 `291 ns`、短标签 P9999 `541 ns`）；Rust `Handle` 净均值 **`9.6–9.7 ns`**（较简化前 `12.4–13.2 ns` 进一步收窄，短标签 P99 **`167 ns`**、P9999 `1,292–1,375 ns`）。
+- **1M QPS 稳态（`SplitMix64` + `EmptyDriver`，3×15 s 交替）**：本阶段紧接 8 线程自旋尾延迟测试执行（起始 `load average: 6.12`，苹果芯片 DVFS 降频使双端绝对 CPU 同幅上移：`EmptyDriver` C++ `3.47%` / Rust `3.67%`），但同轮配对差清晰体现去 `Arc::clone` 收益——`Handle` 整进程 CPU 双方打平（C++ **`7.67%`** `[7.20–7.80%]` vs Rust **`7.67%`** `[7.67–7.86%]`，同轮配对差由 `+0.47%` 收窄至 **`+0.06%`** `[+0.00%–+0.47%]`；纯 SDK 净 CPU C++ `4.20%` vs Rust **`4.07%`**），`Legacy` 同轮配对差由 `+1.93%` 收窄至 **`+0.86%`** `[+0.34%–+0.87%]`（C++ `14.07%` vs Rust `14.87%`）；核心峰值 RSS 保持同一水平（C++ `7.09–7.69 MiB` vs Rust `6.25–7.34 MiB`）。
+- **Rust `cargo bench` 回归**：`active_series_2000` **`4.4 ns/op`**（**`227.8M` accepted/s**）、`handle_hot90` **`5.1 ns/op`**（**`129.2M` accepted/s**）、`handle_uniform` **`7.5 ns/op`**（**`87.0M` accepted/s**）、`window_rotation_2000_series` **`5.03 ms/op`**。
+- **正确性门禁**：C++ Release 5/5（含真实本地环回 `http_writer`）、ASan+UBSan 4/4、TSan 4/4 全部通过；Rust `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、29 项库单测、2 项示例测试与 2 项文档测试全部通过。

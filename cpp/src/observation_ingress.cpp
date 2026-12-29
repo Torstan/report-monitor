@@ -17,6 +17,8 @@ std::atomic<uint64_t> g_next_ingress_id{1};
 
 constexpr uint8_t kFlagAllocated = 1;
 constexpr uint8_t kFlagPinned = 2;
+constexpr uint8_t kFlagActive = 4;
+constexpr uint8_t kFlagStateMask = kFlagAllocated | kFlagPinned;
 
 size_t SystemPageSize() noexcept {
     const long ps = ::sysconf(_SC_PAGESIZE);
@@ -41,21 +43,10 @@ public:
         }
     }
 
+    // Caller guarantees key is absent (invoked only after Find() returned kInvalidId).
     // Strong exception guarantee: throws before mutating any entry or count_.
-    void Insert(std::string_view metric_name, const Tags& tags, size_t hash, uint32_t id,
-                uint32_t generation, size_t max_entries) {
-        if (!entries_.empty()) {
-            const size_t mask = entries_.size() - 1;
-            for (size_t i = hash & mask;; i = (i + 1) & mask) {
-                auto& e = entries_[i];
-                if (!e.occupied) break;
-                if (e.hash == hash && e.key.Matches(metric_name, tags)) {
-                    e.id = id;
-                    e.generation = generation;
-                    return;
-                }
-            }
-        }
+    void InsertAbsent(std::string_view metric_name, const Tags& tags, size_t hash, uint32_t id,
+                      uint32_t generation, size_t max_entries) {
         if (count_ >= max_entries) return;
 
         // Allocate key before modifying table capacity or slots.
@@ -66,19 +57,8 @@ public:
             Rehash(entries_.size() * 2);
         }
 
-        const size_t mask = entries_.size() - 1;
-        for (size_t i = hash & mask;; i = (i + 1) & mask) {
-            auto& e = entries_[i];
-            if (!e.occupied) {
-                e.key = std::move(owned_key);
-                e.hash = hash;
-                e.id = id;
-                e.generation = generation;
-                e.occupied = true;
-                ++count_;
-                return;
-            }
-        }
+        Place(entries_, Entry{true, hash, id, generation, std::move(owned_key)});
+        ++count_;
     }
 
     void Clear() noexcept {
@@ -100,17 +80,20 @@ private:
         SeriesKey key;
     };
 
+    static void Place(std::vector<Entry>& table, Entry&& entry) noexcept {
+        const size_t mask = table.size() - 1;
+        for (size_t i = entry.hash & mask;; i = (i + 1) & mask) {
+            if (!table[i].occupied) {
+                table[i] = std::move(entry);
+                return;
+            }
+        }
+    }
+
     void Rehash(size_t new_cap) {
         std::vector<Entry> next(new_cap);
-        const size_t mask = new_cap - 1;
         for (auto& e : entries_) {
-            if (!e.occupied) continue;
-            for (size_t i = e.hash & mask;; i = (i + 1) & mask) {
-                if (!next[i].occupied) {
-                    next[i] = std::move(e);
-                    break;
-                }
-            }
+            if (e.occupied) Place(next, std::move(e));
         }
         entries_ = std::move(next);
     }
@@ -119,50 +102,33 @@ private:
     size_t count_ = 0;
 };
 
+struct RetiringRing {
+    std::shared_ptr<SpscRing> ptr;
+
+    RetiringRing() = default;
+    explicit RetiringRing(std::shared_ptr<SpscRing> p) noexcept : ptr(std::move(p)) {}
+    ~RetiringRing() {
+        if (ptr) ptr->Retire();
+    }
+    RetiringRing(RetiringRing&&) noexcept = default;
+    RetiringRing& operator=(RetiringRing&& other) noexcept {
+        if (this != &other) {
+            if (ptr) ptr->Retire();
+            ptr = std::move(other.ptr);
+        }
+        return *this;
+    }
+    RetiringRing(const RetiringRing&) = delete;
+    RetiringRing& operator=(const RetiringRing&) = delete;
+};
+
 struct LegacyThreadBinding {
     uint64_t ingress_id = 0;
-    std::shared_ptr<SpscRing> ring;
+    RetiringRing ring;
     std::shared_ptr<const std::atomic<bool>> closed_watch;
     bool attach_failed = false;
     uint64_t cache_epoch = 0;
     LocalKeyCache cache;
-
-    LegacyThreadBinding() = default;
-    LegacyThreadBinding(uint64_t id, std::shared_ptr<SpscRing> r,
-                        std::shared_ptr<const std::atomic<bool>> closed, bool failed = false)
-        : ingress_id(id),
-          ring(std::move(r)),
-          closed_watch(std::move(closed)),
-          attach_failed(failed) {}
-    ~LegacyThreadBinding() {
-        if (ring) ring->Retire();
-    }
-    LegacyThreadBinding(LegacyThreadBinding&& other) noexcept
-        : ingress_id(other.ingress_id),
-          ring(std::move(other.ring)),
-          closed_watch(std::move(other.closed_watch)),
-          attach_failed(other.attach_failed),
-          cache_epoch(other.cache_epoch),
-          cache(std::move(other.cache)) {
-        other.ingress_id = 0;
-        other.attach_failed = false;
-    }
-    LegacyThreadBinding& operator=(LegacyThreadBinding&& other) noexcept {
-        if (this != &other) {
-            if (ring) ring->Retire();
-            ingress_id = other.ingress_id;
-            ring = std::move(other.ring);
-            closed_watch = std::move(other.closed_watch);
-            attach_failed = other.attach_failed;
-            cache_epoch = other.cache_epoch;
-            cache = std::move(other.cache);
-            other.ingress_id = 0;
-            other.attach_failed = false;
-        }
-        return *this;
-    }
-    LegacyThreadBinding(const LegacyThreadBinding&) = delete;
-    LegacyThreadBinding& operator=(const LegacyThreadBinding&) = delete;
 };
 
 struct LegacyThreadTable {
@@ -365,13 +331,14 @@ bool ObservationIngress::Push(int64_t value, std::string_view metric_name, const
         if (!status.ok()) {
             if (status.code() != StatusCode::kCancelled) {
                 stats_.dropped_observations.fetch_add(1, std::memory_order_relaxed);
-                LegacyThreadBinding failed(instance_id_, nullptr, closed_, /*failed=*/true);
-                table.bindings.push_back(std::move(failed));
+                table.bindings.push_back(
+                    LegacyThreadBinding{instance_id_, RetiringRing{}, closed_, true, 0, {}});
             }
             return false;
         }
-        // Construct binding before push_back so bad_alloc still retires the ring via ~LegacyThreadBinding.
-        LegacyThreadBinding entry(instance_id_, std::move(ring), closed_);
+        // Wrap ring before push_back so bad_alloc still retires the ring via ~RetiringRing.
+        LegacyThreadBinding entry{instance_id_, RetiringRing(std::move(ring)), closed_, false, 0,
+                                  {}};
         table.bindings.push_back(std::move(entry));
         binding = &table.bindings.back();
     }
@@ -397,9 +364,10 @@ bool ObservationIngress::Push(int64_t value, std::string_view metric_name, const
             return false;
         }
         hit = {resolved.id, resolved.generation};
-        binding->cache.Insert(metric_name, tags, hash, hit.id, hit.generation, registry_capacity_);
+        binding->cache.InsertAbsent(metric_name, tags, hash, hit.id, hit.generation,
+                                    registry_capacity_);
     }
-    return binding->ring->TryPush(hit.id, value, hit.generation);
+    return binding->ring.ptr->TryPush(hit.id, value, hit.generation);
 }
 
 void ObservationIngress::SyncPendingRings() {
@@ -424,8 +392,13 @@ void ObservationIngress::SyncCollectorMeta() {
         const auto& s = registry_[i];
         const uint8_t flags =
             static_cast<uint8_t>((s.allocated ? kFlagAllocated : 0) | (s.pinned ? kFlagPinned : 0));
-        if (collector_generations_[i] != s.generation || collector_flags_[i] != flags) {
-            if (s.allocated) collector_keys_[i] = s.key;
+        const uint8_t old_state = collector_flags_[i] & kFlagStateMask;
+        if (collector_generations_[i] != s.generation || old_state != flags) {
+            if (s.allocated) {
+                collector_keys_[i] = s.key;
+            } else {
+                collector_keys_[i] = {};
+            }
             collector_generations_[i] = s.generation;
             collector_flags_[i] = flags;
         }
@@ -436,7 +409,7 @@ void ObservationIngress::SyncCollectorMeta() {
 
 void ObservationIngress::ReclaimInactiveDynamic(
     const std::vector<uint32_t>& active_in_closed_window) {
-    // Fast check: skip locking registry_mu_ if no dynamic slots exist.
+    // Fast check: skip scanning or locking if no dynamic slots exist.
     bool has_dynamic = false;
     for (uint8_t f : collector_flags_) {
         if ((f & kFlagAllocated) && !(f & kFlagPinned)) {
@@ -446,22 +419,32 @@ void ObservationIngress::ReclaimInactiveDynamic(
     }
     if (!has_dynamic) return;
 
-    active_bitmap_.assign(collector_flags_.size(), 0);
     for (uint32_t id : active_in_closed_window) {
-        if (id < active_bitmap_.size()) active_bitmap_[id] = 1;
+        if (id < collector_flags_.size()) collector_flags_[id] |= kFlagActive;
     }
+
+    std::vector<uint32_t> to_reclaim;
+    for (size_t i = 0; i < collector_flags_.size(); ++i) {
+        const bool was_active = (collector_flags_[i] & kFlagActive) != 0;
+        collector_flags_[i] &= static_cast<uint8_t>(~kFlagActive);
+        if ((collector_flags_[i] & kFlagAllocated) && !(collector_flags_[i] & kFlagPinned) &&
+            !was_active) {
+            to_reclaim.push_back(static_cast<uint32_t>(i));
+        }
+    }
+    if (to_reclaim.empty()) return;
 
     bool reclaimed = false;
     {
         std::lock_guard lock(registry_mu_);
-        const size_t limit = std::min(registry_.size(), active_bitmap_.size());
-        for (size_t i = 0; i < limit; ++i) {
+        for (uint32_t i : to_reclaim) {
+            if (i >= registry_.size()) continue;
             auto& slot = registry_[i];
-            if (slot.allocated && !slot.pinned && !active_bitmap_[i]) {
+            if (slot.allocated && !slot.pinned) {
                 key_to_id_.erase(slot.key);
                 slot.key = {};
                 slot.allocated = false;
-                free_ids_.push_back(static_cast<uint32_t>(i));
+                free_ids_.push_back(i);
                 reclaimed = true;
             }
         }
@@ -534,9 +517,8 @@ void ObservationIngress::Drain(Phase phase, WindowManager& windows) {
 
 std::vector<MetricRow> ObservationIngress::Rotate(int64_t boundary_ms_utc, WindowManager& windows) {
     SyncCollectorMeta();
-    std::vector<uint32_t> active_ids;
-    auto rows = windows.Rotate(boundary_ms_utc, collector_keys_, &active_ids);
-    ReclaimInactiveDynamic(active_ids);
+    auto rows = windows.Rotate(boundary_ms_utc, collector_keys_, &collector_active_ids_);
+    ReclaimInactiveDynamic(collector_active_ids_);
     return rows;
 }
 
