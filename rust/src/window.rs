@@ -1,24 +1,18 @@
 use crate::accumulator::{Accumulator, MetricRow, SeriesKey};
 use crate::types::ReporterStats;
-use std::collections::{hash_map::Entry, HashMap};
 use std::sync::{
     atomic::{AtomicI64, AtomicU64, Ordering::Relaxed},
     Arc, Mutex,
 };
 use std::time::SystemTime;
 
-// All producers write here under saturation while the collector counts accepted values.
-#[repr(align(128))]
-#[derive(Default)]
-struct QueueFullCounter(AtomicU64);
-
 #[derive(Default)]
 pub(crate) struct StatsCounters {
-    queue_full: QueueFullCounter,
     pub accepted_observations: AtomicU64,
     pub dropped_partial_window_observations: AtomicU64,
     pub invalid_intervals: AtomicU64,
     pub dropped_new_series: AtomicU64,
+    pub dropped_observations: AtomicU64,
     pub histogram_overflows: AtomicU64,
     pub sum_overflows: AtomicU64,
     pub active_series: AtomicI64,
@@ -33,22 +27,17 @@ pub(crate) struct StatsCounters {
 }
 
 impl StatsCounters {
-    pub fn drop_queue_full(&self) {
-        self.queue_full.0.fetch_add(1, Relaxed);
-    }
-
     pub fn snapshot(&self) -> ReporterStats {
         let (last_insert_success_at, last_insert_error) = self.last_insert.lock().unwrap().clone();
         ReporterStats {
-            dropped_queue_full_observations: self.queue_full.0.load(Relaxed),
+            dropped_queue_full_observations: 0,
             accepted_observations: self.accepted_observations.load(Relaxed),
             dropped_partial_window_observations: self
                 .dropped_partial_window_observations
                 .load(Relaxed),
             invalid_intervals: self.invalid_intervals.load(Relaxed),
             dropped_new_series: self.dropped_new_series.load(Relaxed),
-            // The pre-sized histogram accepts every clamped, nonnegative input.
-            dropped_observations: 0,
+            dropped_observations: self.dropped_observations.load(Relaxed),
             histogram_overflows: self.histogram_overflows.load(Relaxed),
             sum_overflows: self.sum_overflows.load(Relaxed),
             active_series: self.active_series.load(Relaxed),
@@ -65,10 +54,17 @@ impl StatsCounters {
     }
 }
 
+struct WindowSlot {
+    acc: Accumulator,
+    counted_dynamic: bool,
+}
+
 pub(crate) struct WindowManager {
     limit: usize,
     stats: Arc<StatsCounters>,
-    series: HashMap<SeriesKey, Accumulator>,
+    slots: Vec<Option<WindowSlot>>,
+    active_ids: Vec<u32>,
+    dynamic_active_count: usize,
     timestamp_ms: i64,
 }
 
@@ -77,60 +73,98 @@ impl WindowManager {
         Self {
             limit,
             stats,
-            series: HashMap::new(),
+            slots: Vec::with_capacity(limit.min(2048)),
+            active_ids: Vec::with_capacity(limit.min(2048)),
+            dynamic_active_count: 0,
             timestamp_ms: 0,
         }
     }
 
-    pub fn record_series(&mut self, key: SeriesKey, values: &[i64]) {
-        let full = self.series.len() == self.limit;
-        let acc = match self.series.entry(key) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(_) if full => {
-                self.stats
-                    .dropped_new_series
-                    .fetch_add(values.len() as u64, Relaxed);
-                return;
+    pub fn mark_pinned(&mut self, series_id: u32) {
+        if let Some(Some(entry)) = self.slots.get_mut(series_id as usize) {
+            if entry.counted_dynamic {
+                entry.counted_dynamic = false;
+                self.dynamic_active_count -= 1;
             }
-            Entry::Vacant(entry) => {
-                self.stats.active_series.fetch_add(1, Relaxed);
-                entry.insert(Accumulator::new())
-            }
-        };
-        let mut histogram_overflows = 0;
-        let mut sum_overflows = 0;
-        for &value in values {
-            let (histogram, sum) = acc.observe(value);
-            histogram_overflows += u64::from(histogram);
-            sum_overflows += u64::from(sum);
-        }
-        self.stats
-            .accepted_observations
-            .fetch_add(values.len() as u64, Relaxed);
-        if histogram_overflows > 0 {
-            self.stats
-                .histogram_overflows
-                .fetch_add(histogram_overflows, Relaxed);
-        }
-        if sum_overflows > 0 {
-            self.stats.sum_overflows.fetch_add(sum_overflows, Relaxed);
         }
     }
 
-    pub fn rotate(&mut self, boundary_ms: i64) -> Vec<MetricRow> {
+    pub fn record(&mut self, series_id: u32, value: i64, is_pinned: bool, pinned_reserved: usize) {
+        let idx = series_id as usize;
+        if idx >= self.slots.len() {
+            self.slots.resize_with(idx + 1, || None);
+        }
+        let slot = &mut self.slots[idx];
+        if slot.is_none() {
+            let quota_full = if is_pinned {
+                self.active_ids.len() >= self.limit
+            } else {
+                self.active_ids.len() >= self.limit
+                    || self.dynamic_active_count + pinned_reserved >= self.limit
+            };
+            if quota_full {
+                self.stats.dropped_new_series.fetch_add(1, Relaxed);
+                return;
+            }
+            *slot = Some(WindowSlot {
+                acc: Accumulator::new(),
+                counted_dynamic: !is_pinned,
+            });
+            self.active_ids.push(series_id);
+            if !is_pinned {
+                self.dynamic_active_count += 1;
+            }
+            self.stats
+                .active_series
+                .store(self.active_ids.len() as i64, Relaxed);
+        }
+        let entry = slot.as_mut().expect("slot initialized above");
+        let (histogram_overflow, sum_overflow) = entry.acc.observe(value);
+        self.stats.accepted_observations.fetch_add(1, Relaxed);
+        if histogram_overflow {
+            self.stats.histogram_overflows.fetch_add(1, Relaxed);
+        }
+        if sum_overflow {
+            self.stats.sum_overflows.fetch_add(1, Relaxed);
+        }
+    }
+
+    pub fn rotate(
+        &mut self,
+        boundary_ms: i64,
+        keys: &[SeriesKey],
+        active_out: Option<&mut Vec<u32>>,
+    ) -> Vec<MetricRow> {
         let previous = std::mem::replace(&mut self.timestamp_ms, boundary_ms);
+        let mut rows = Vec::with_capacity(self.active_ids.len());
+        for &id in &self.active_ids {
+            let idx = id as usize;
+            if let Some(entry) = self.slots.get_mut(idx).and_then(Option::take) {
+                if let Some(key) = keys.get(idx) {
+                    rows.push(entry.acc.row(key.clone(), previous));
+                }
+            }
+        }
+        if let Some(out) = active_out {
+            out.clear();
+            out.extend_from_slice(&self.active_ids);
+        }
+        self.active_ids.clear();
+        self.dynamic_active_count = 0;
         self.stats.active_series.store(0, Relaxed);
-        let mut rows: Vec<_> = self
-            .series
-            .drain()
-            .map(|(k, a)| a.row(k, previous))
-            .collect();
         rows.sort_unstable_by(|a, b| a.key.cmp(&b.key));
         rows
     }
 
     pub fn discard(&mut self) {
-        let lost = self.series.drain().map(|(_, a)| a.count()).sum();
+        let mut lost = 0u64;
+        for &id in &self.active_ids {
+            if let Some(entry) = self.slots.get_mut(id as usize).and_then(Option::take) {
+                lost += entry.acc.count();
+            }
+        }
+        self.active_ids.clear();
+        self.dynamic_active_count = 0;
         self.stats
             .dropped_partial_window_observations
             .fetch_add(lost, Relaxed);

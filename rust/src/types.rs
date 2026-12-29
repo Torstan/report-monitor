@@ -1,8 +1,71 @@
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use url::Url;
 
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const DEFAULT_MAX_ACTIVE_SERIES: usize = 2000;
+pub(crate) const DEFAULT_MAX_PENDING_BATCHES: usize = 10;
+pub(crate) const DEFAULT_SPSC_RING_CAPACITY: usize = 16_384;
+pub(crate) const DEFAULT_COLLECTOR_POLL_INTERVAL: Duration = Duration::from_micros(500);
+
+/// Background worker identity passed to [`WorkerThreadInit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerRole {
+    Collector,
+    Sender,
+}
+
+/// Optional callback invoked once on each background worker thread at startup
+/// (for example to pin housekeeping threads onto dedicated CPU cores).
+#[derive(Clone)]
+pub struct WorkerThreadInit(pub(crate) Arc<dyn Fn(WorkerRole) + Send + Sync>);
+
+impl WorkerThreadInit {
+    pub fn new(f: impl Fn(WorkerRole) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    pub(crate) fn invoke(&self, role: WorkerRole) {
+        (self.0)(role);
+    }
+}
+
+impl PartialEq for WorkerThreadInit {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for WorkerThreadInit {}
+
+impl fmt::Debug for WorkerThreadInit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("WorkerThreadInit(..)")
+    }
+}
+
+/// Opaque handle returned by [`Reporter::register_series`](crate::Reporter::register_series)
+/// for lock-free, zero-allocation hot-path recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SeriesHandle {
+    pub(crate) id: u32,
+}
+
+impl SeriesHandle {
+    pub const INVALID: Self = Self { id: u32::MAX };
+
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        self.id != u32::MAX
+    }
+}
+
+impl Default for SeriesHandle {
+    fn default() -> Self {
+        Self::INVALID
+    }
+}
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct HttpConfig {
@@ -19,6 +82,9 @@ pub struct Config {
     pub http: HttpConfig,
     pub max_active_series: usize,
     pub max_pending_batches: usize,
+    pub spsc_ring_capacity: usize,
+    pub collector_poll_interval: Duration,
+    pub worker_thread_init: Option<WorkerThreadInit>,
 }
 
 impl Config {
@@ -37,6 +103,13 @@ impl Config {
                 "HTTP bearer token contains a control character".into(),
             ));
         }
+        if self.spsc_ring_capacity != 0
+            && (self.spsc_ring_capacity < 2 || !self.spsc_ring_capacity.is_power_of_two())
+        {
+            return Err(Error(
+                "spsc_ring_capacity must be a power of two at least 2".into(),
+            ));
+        }
         if self.http.dial_timeout.is_zero() {
             self.http.dial_timeout = DEFAULT_TIMEOUT;
         }
@@ -44,10 +117,16 @@ impl Config {
             self.http.request_timeout = DEFAULT_TIMEOUT;
         }
         if self.max_active_series == 0 {
-            self.max_active_series = 2000;
+            self.max_active_series = DEFAULT_MAX_ACTIVE_SERIES;
         }
         if self.max_pending_batches == 0 {
-            self.max_pending_batches = 10;
+            self.max_pending_batches = DEFAULT_MAX_PENDING_BATCHES;
+        }
+        if self.spsc_ring_capacity == 0 {
+            self.spsc_ring_capacity = DEFAULT_SPSC_RING_CAPACITY;
+        }
+        if self.collector_poll_interval.is_zero() {
+            self.collector_poll_interval = DEFAULT_COLLECTOR_POLL_INTERVAL;
         }
         Ok(self)
     }

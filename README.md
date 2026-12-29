@@ -195,6 +195,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         ..Default::default()
     })?);
+
+    // Low-latency path (zero locks, zero heap allocations, zero syscalls on hot thread):
+    let req_handle = reporter.register_series("user_req", ["succ"])?;
+    let recorder = reporter.create_thread_recorder()?; // Call on the producing thread.
+    recorder.record(req_handle, 12); // Any nonnegative integer value (unit-agnostic).
+
+    // Legacy convenience path (reuses per-thread SPSC ring via thread-local key cache):
     reporter.report(10, "user_req", ["succ"]);
     reporter.report(300, "user_req", ["fail", "timeout"]);
 
@@ -204,9 +211,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Share one reporter across the process. Call `report` with zero to five borrowed tags.
-For a slice of dynamic length, use `Tags::try_from(slice)?`. The reporter owns the
-names and tags it needs before returning. `stats()` includes all 18 observation and delivery fields.
+Share one reporter across the process. For low-latency hot threads, pre-register
+handles once via `register_series` (`Copy + Send + Sync`) and create one
+`ThreadRecorder` (`Send + !Sync`) per producing thread via
+`create_thread_recorder`, then call `recorder.record(handle, value)` with zero
+locks, zero heap allocations and zero syscalls. The legacy `report` method
+accepts zero to five borrowed tags (or `Tags::try_from(slice)?` for dynamic
+slices) and reuses the same per-thread SPSC ring through a thread-local key
+cache. `stats()` includes all 18 observation and delivery fields.
 
 The endpoint accepts an HTTP(S) base URL with an optional path prefix. IPv6 literals
 use brackets, for example `http://[::1]:18080`. Rust rejects IPv6 zone identifiers
@@ -217,14 +229,19 @@ A leading `.` or `*.` matches subdomains only. A port restricts a rule to that p
 Set `APP_ENV` before construction.
 An unset value gives an empty environment. Non-UTF-8 `APP_ENV` returns a construction
 error. Zero selects the defaults of five seconds for each HTTP timeout, 2,000 active
-series and ten queued batches plus one in flight.
+series, ten queued batches plus one in flight, `16,384` SPSC ring slots and `500 µs`
+collector polling. Use `Config::worker_thread_init` (`WorkerThreadInit::new`) to
+pin `WorkerRole::Collector` and `WorkerRole::Sender` onto dedicated housekeeping
+cores in low-latency deployments. The crate keeps `#![forbid(unsafe_code)]` and
+pre-faults ring pages on attachment; Linux deployments needing page pinning can
+call `mlockall` at process startup.
 
 The collector and sender run on dedicated threads. Synchronous and async callers
 use the same API. The first `close` sets the drain budget and joins both workers.
 Pass `None` to wait indefinitely. A timeout interrupts HTTP or retry backoff,
 and the error and pending gauges identify outstanding work. Concurrent and later
 calls receive the first close result. Dropping an open reporter uses a five-second
-budget. Call `close` explicitly to observe delivery errors. [Crate](rust/Cargo.toml) · [Delivery decision](DECISIONS.md#d013-add-a-synchronous-rust-sdk-with-a-private-delivery-runtime)
+budget. Call `close` explicitly to observe delivery errors. [Crate](rust/Cargo.toml) · [Delivery decision](DECISIONS.md#d013-add-a-synchronous-rust-sdk-with-a-private-delivery-runtime) · [Rust SPSC decision](DECISIONS.md#d016-adopt-per-thread-safe-rust-spsc-rings-and-series-handles)
 
 ## Runtime metadata
 
@@ -248,11 +265,12 @@ counts observations discarded after a missed minute, valid calls skipped while
 waiting for the next window, and
 observations discarded from the final partial minute at shutdown.
 
-Both SDKs enqueue each observation into a sharded buffer bounded by sample count.
-The collector wakes on arrival, admits series up to the configured limit and
-updates HDR and exact totals. At a UTC cut, it switches admission to the next
-window before aggregating the detached input. Both SDKs preserve enqueue order
-within each shard. Sum overflow counts follow each collector's addition order.
+Both SDKs enqueue each observation into a per-thread lock-free SPSC ring bounded by
+sample count. The collector polls rings periodically (default `500 µs`), admits
+series up to the configured limit and updates HDR and exact totals. At a UTC
+boundary, it drains each ring lock-free and rotates the completed window without
+stalling producers. Both SDKs preserve enqueue order within each thread's ring.
+Sum overflow counts follow each collector's addition order.
 
 The background timer owns nominal UTC minute windows. Recording a sample
 does no wall-clock read. A small timer scheduling delay can therefore place an
@@ -277,14 +295,13 @@ active-series and write-queue state, insert attempts/failures/successes, and
 the last successful insert time and current insert error. A successful insert
 clears `last_insert_error`.
 
-C++ gives each producing thread a 256-byte-separated lock-free SPSC ring (default
-16,384 slots × 16-byte POD samples, pre-faulted and optionally `mlock`-pinned on
-attachment) and polls rings in batches (default `500 µs`) without locking
-producers at minute cuts. Rust has 32 input shards with 1,024 pending
-observations per shard, and each collector can process a detached buffer while
-callers fill the next one. When a ring or shard buffer is full, the caller drops
-the new sample, increments `dropped_queue_full_observations` and returns. This
-counter is visible immediately.
+Both C++ and Rust give each producing thread a 256-byte-separated lock-free SPSC
+ring (default 16,384 slots × 16-byte samples, pre-faulted at attachment; C++ also
+supports optional `mlock` pinning) and poll rings in batches (default `500 µs`)
+without locking producers at minute cuts. When a ring is full, the caller drops
+the new sample, increments its producer-local drop counter and returns; `Stats()`
+/ `stats()` folds all active and retired ring counters so
+`dropped_queue_full_observations` and `invalid_intervals` are visible immediately.
 Accepted observations, active series and overflows reflect completed collector work. A stats read leaves
 queued work with the collector. Rebuild C++ clients and the static library
 together when upgrading to this `ReporterStats` layout.

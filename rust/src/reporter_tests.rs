@@ -2,15 +2,20 @@ use super::*;
 use crate::contract_tests::config;
 use crate::sender::tests::batch;
 use crate::sender::{Abort, Batch, WriteError};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-fn collector() -> Collector {
+fn collector_with_ring(ring_capacity: usize) -> Collector {
     let stats = Arc::new(StatsCounters::default());
     Collector::new(
-        Arc::new(ObservationIngress::new(stats.clone())),
+        Arc::new(ObservationIngress::new(2000, ring_capacity, stats.clone())),
         Arc::new(Sender::new(10, stats.clone())),
         WindowManager::new(2000, stats),
+        DEFAULT_COLLECTOR_POLL_INTERVAL,
     )
+}
+
+fn collector() -> Collector {
+    collector_with_ring(DEFAULT_SPSC_RING_CAPACITY)
 }
 
 #[test]
@@ -22,18 +27,19 @@ fn warms_recovers_and_flushes_only_a_completed_minute_on_stop() {
         record(10);
         c.rotate_at(60000, 120000); // Missed even the first boundary.
         record(10);
-        assert_eq!(q.stats.snapshot(), ReporterStats::default());
+        assert_eq!(q.snapshot_stats(), ReporterStats::default());
         c.rotate_at(120000, 120000);
         record(20);
-        assert_eq!(q.stats.snapshot().accepted_observations, 0);
+        assert_eq!(q.snapshot_stats().accepted_observations, 0);
         c.rotate_at(180000, 240000);
         record(5); // Waiting for recovery.
-        assert_eq!(q.stats.snapshot().dropped_partial_window_observations, 2);
+        c.drain();
+        assert_eq!(q.snapshot_stats().dropped_partial_window_observations, 2);
         c.rotate_at(300000, 300000);
         record(30);
         // Check the two sides of the next boundary to millisecond precision.
         c.finish(360000, stop_at);
-        let s = q.stats.snapshot();
+        let s = q.snapshot_stats();
         assert_eq!((s.pending_batches, s.pending_rows), (sent, sent));
         assert_eq!(s.accepted_observations, 2);
         assert_eq!(s.dropped_partial_window_observations, 3 - sent as u64);
@@ -43,7 +49,7 @@ fn warms_recovers_and_flushes_only_a_completed_minute_on_stop() {
 
 #[test]
 fn blocked_collector_accounts_for_all_32_producers_at_capacity() {
-    let mut c = collector();
+    let mut c = collector_with_ring(1024);
     c.rotate_at(60000, 60000);
     let q = &c.ingress;
     thread::scope(|scope| {
@@ -55,12 +61,12 @@ fn blocked_collector_accounts_for_all_32_producers_at_capacity() {
             });
         }
     });
-    let before = q.stats.snapshot();
+    let before = q.snapshot_stats();
     assert_eq!(before.accepted_observations, 0);
     assert!(before.dropped_queue_full_observations > 0);
-    c.cut(Phase::Recording);
-    let rows = c.windows.rotate(120000);
-    let s = c.ingress.stats.snapshot();
+    c.drain();
+    let rows = c.state.rotate(&c.ingress, 120000, &mut c.windows, true);
+    let s = c.ingress.snapshot_stats();
     assert_eq!(
         s.accepted_observations + s.dropped_queue_full_observations,
         320000
@@ -75,16 +81,17 @@ struct BlockingWriter {
     closed: Arc<AtomicBool>,
 }
 
+impl Drop for BlockingWriter {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
 impl BatchWriter for BlockingWriter {
     async fn write(&mut self, _: &Batch, abort: &Abort) -> Result<(), WriteError> {
         self.started.send(()).unwrap();
         abort.wait().await;
         Err(WriteError::Cancelled)
-    }
-
-    fn close(self) -> Result<(), String> {
-        self.closed.store(true, Ordering::Release);
-        Err("writer close failed".into())
     }
 }
 
@@ -96,8 +103,9 @@ fn first_close_budget_interrupts_delivery_and_joins_once() {
         started,
         closed: closed.clone(),
     };
+    let cfg = config().normalize().unwrap();
     let reporter =
-        Reporter::start_workers(2000, 10, move || Ok(writer), thread::Builder::new()).unwrap();
+        Reporter::start_workers(&cfg, move || Ok(writer), thread::Builder::new()).unwrap();
     {
         let shutdown = reporter.shutdown.lock().unwrap();
         let sender = &shutdown.workers.as_ref().unwrap().sender;
@@ -123,12 +131,7 @@ fn first_close_budget_interrupts_delivery_and_joins_once() {
     assert!(start.elapsed() < Duration::from_secs(2));
     assert!(closed.load(Ordering::Acquire));
     let msg = err.to_string();
-    for detail in [
-        "timed out",
-        "cancel",
-        "2 unsent batches",
-        "writer close failed",
-    ] {
+    for detail in ["timed out", "cancel", "2 unsent batches"] {
         assert!(msg.contains(detail), "{msg}");
     }
     let s = reporter.stats();
@@ -138,6 +141,7 @@ fn first_close_budget_interrupts_delivery_and_joins_once() {
 
 #[test]
 fn drop_and_failed_rotation_start_close_the_sender() {
+    let cfg = config().normalize().unwrap();
     for fail in [false, true] {
         let closed = Arc::new(AtomicBool::new(false));
         let writer = BlockingWriter {
@@ -145,8 +149,7 @@ fn drop_and_failed_rotation_start_close_the_sender() {
             closed: closed.clone(),
         };
         let result = Reporter::start_workers(
-            2000,
-            10,
+            &cfg,
             move || Ok(writer),
             if fail {
                 thread::Builder::new().stack_size(isize::MAX as usize)
@@ -161,19 +164,42 @@ fn drop_and_failed_rotation_start_close_the_sender() {
 }
 
 #[test]
+fn worker_thread_init_runs_for_both_collector_and_sender() {
+    use crate::types::WorkerThreadInit;
+    let collector_calls = Arc::new(AtomicUsize::new(0));
+    let sender_calls = Arc::new(AtomicUsize::new(0));
+    let c_clone = collector_calls.clone();
+    let s_clone = sender_calls.clone();
+
+    let mut cfg = config();
+    cfg.worker_thread_init = Some(WorkerThreadInit::new(move |role| match role {
+        WorkerRole::Collector => {
+            c_clone.fetch_add(1, Ordering::Relaxed);
+        }
+        WorkerRole::Sender => {
+            s_clone.fetch_add(1, Ordering::Relaxed);
+        }
+    }));
+    let reporter = Reporter::new(cfg).unwrap();
+    reporter.close(Some(Duration::from_secs(2))).unwrap();
+    assert_eq!(collector_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(sender_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn elapsed_deadline_fires_even_when_the_wall_clock_moves_back() {
     let c = collector();
     let ingress = c.ingress.clone();
     let worker =
         thread::spawn(move || c.run(60000, Instant::now() + Duration::from_millis(15), || 30000));
     let limit = Instant::now() + Duration::from_secs(2);
-    while ingress.stats.snapshot().accepted_observations == 0 && Instant::now() < limit {
+    while ingress.snapshot_stats().accepted_observations == 0 && Instant::now() < limit {
         ingress.report(10, "clock", Tags::default());
         thread::sleep(Duration::from_millis(1));
     }
     ingress.stop();
     worker.join().unwrap();
-    assert!(ingress.stats.snapshot().accepted_observations > 0);
+    assert!(ingress.snapshot_stats().accepted_observations > 0);
 }
 
 #[test]

@@ -8,6 +8,7 @@ use std::{
 
 // Cargo benchmark targets are separate crates. Compile the private window implementation
 // here to time its rotation directly without exposing a synthetic clock or a public flush.
+#[allow(dead_code)]
 #[path = "../src/accumulator.rs"]
 mod accumulator;
 #[allow(dead_code)]
@@ -40,6 +41,10 @@ fn report_workloads(keys: &[String]) {
         ..Default::default()
     })
     .unwrap();
+    let handles: Vec<_> = keys
+        .iter()
+        .map(|k| reporter.register_series(k, ["succ"]).unwrap())
+        .collect();
     // Seed exactly once in a fresh UTC minute. Wait for every observation to be
     // recorded: the collector can admit the last key before updating its count.
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
@@ -57,39 +62,57 @@ fn report_workloads(keys: &[String]) {
         );
         thread::yield_now();
     }
-    for name in ["single", "uniform", "hot90"] {
-        let before = reporter.stats();
-        let start = Instant::now();
-        thread::scope(|scope| {
-            for worker in 0..20 {
-                let reporter = &reporter;
-                scope.spawn(move || {
-                    let mut rng = StdRng::seed_from_u64(worker);
-                    for _ in 0..CALLS / 20 {
-                        let i = if name == "uniform" || (name == "hot90" && rng.gen_ratio(1, 10)) {
-                            rng.gen_range(0..keys.len())
+    for use_handle in [false, true] {
+        for name in ["single", "uniform", "hot90"] {
+            let label = if use_handle {
+                format!("handle_{name}")
+            } else {
+                name.to_string()
+            };
+            let before = reporter.stats();
+            let start = Instant::now();
+            thread::scope(|scope| {
+                for worker in 0..20 {
+                    let reporter = &reporter;
+                    let handles = &handles;
+                    scope.spawn(move || {
+                        let recorder = if use_handle {
+                            Some(reporter.create_thread_recorder().unwrap())
                         } else {
-                            0
+                            None
                         };
-                        reporter.report(10, &keys[i], ["succ"]);
-                    }
-                });
+                        let mut rng = StdRng::seed_from_u64(worker);
+                        for _ in 0..CALLS / 20 {
+                            let i =
+                                if name == "uniform" || (name == "hot90" && rng.gen_ratio(1, 10)) {
+                                    rng.gen_range(0..keys.len())
+                                } else {
+                                    0
+                                };
+                            if let Some(rec) = recorder.as_ref() {
+                                rec.record(handles[i], 10);
+                            } else {
+                                reporter.report(10, &keys[i], ["succ"]);
+                            }
+                        }
+                    });
+                }
+            });
+            loop {
+                let after = reporter.stats();
+                let accepted = after.accepted_observations - before.accepted_observations;
+                let drops =
+                    after.dropped_queue_full_observations - before.dropped_queue_full_observations;
+                if accepted + drops == CALLS {
+                    measurement(&label, start.elapsed(), CALLS, accepted, drops);
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(15),
+                    "{label}: {accepted} accepted + {drops} dropped for {CALLS} calls (before {before:?}, after {after:?})"
+                );
+                thread::yield_now();
             }
-        });
-        loop {
-            let after = reporter.stats();
-            let accepted = after.accepted_observations - before.accepted_observations;
-            let drops =
-                after.dropped_queue_full_observations - before.dropped_queue_full_observations;
-            if accepted + drops == CALLS {
-                measurement(name, start.elapsed(), CALLS, accepted, drops);
-                break;
-            }
-            assert!(
-                start.elapsed() < Duration::from_secs(15),
-                "{name}: {accepted} accepted + {drops} dropped for {CALLS} calls (before {before:?}, after {after:?})"
-            );
-            thread::yield_now();
         }
     }
     reporter.close(Some(Duration::from_secs(5))).unwrap();
@@ -99,28 +122,31 @@ fn window_workloads(keys: &[String]) {
     use accumulator::SeriesKey;
     let stats = Arc::new(window::StatsCounters::default());
     let mut windows = window::WindowManager::new(SERIES, stats.clone());
-    let key = |i: usize| SeriesKey::new(&keys[i], ["succ"].into());
-    windows.rotate(0);
+    let series_keys: Vec<_> = keys
+        .iter()
+        .map(|k| SeriesKey::new(k, ["succ"].into()))
+        .collect();
+    windows.rotate(0, &series_keys, None);
     for i in 0..SERIES {
-        windows.record_series(key(i), &[10]);
+        windows.record(i as u32, 10, true, SERIES);
     }
     let start = Instant::now();
     for i in 0..CALLS {
-        windows.record_series(key(i as usize % SERIES), &[10]);
+        windows.record((i as usize % SERIES) as u32, 10, true, SERIES);
     }
     let accepted = stats.snapshot().accepted_observations - SERIES as u64;
     assert_eq!(accepted, CALLS);
     measurement("active_series_2000", start.elapsed(), CALLS, accepted, 0);
 
-    windows.rotate(60_000);
+    windows.rotate(60_000, &series_keys, None);
     let start = Instant::now();
     let rotations = 12;
     let mut samples = 0;
     for cut in 0..rotations {
         for i in 0..SERIES {
-            windows.record_series(key(i), &[10]);
+            windows.record(i as u32, 10, true, SERIES);
         }
-        let rows = windows.rotate((cut as i64 + 2) * 60_000);
+        let rows = windows.rotate((cut as i64 + 2) * 60_000, &series_keys, None);
         assert_eq!(rows.len(), SERIES);
         samples += rows.iter().map(|r| r.count as u64).sum::<u64>();
     }

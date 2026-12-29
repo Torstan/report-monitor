@@ -1,7 +1,11 @@
 use crate::http_writer::HttpWriter;
-use crate::ingress::{Buffers, ObservationIngress, Phase, Wake};
+use crate::ingress::{CollectorState, ObservationIngress, Phase, RingProducer, Wake};
 use crate::sender::{Batch, BatchWriter, Sender};
-use crate::types::{CloseError, Config, Error, ReporterStats, Tags, DEFAULT_TIMEOUT};
+use crate::types::{
+    CloseError, Config, Error, ReporterStats, SeriesHandle, Tags, WorkerRole, DEFAULT_TIMEOUT,
+};
+#[cfg(test)]
+use crate::types::{DEFAULT_COLLECTOR_POLL_INTERVAL, DEFAULT_SPSC_RING_CAPACITY};
 use crate::window::{StatsCounters, WindowManager};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -49,27 +53,59 @@ fn runtime_metadata(
     Ok((host, env))
 }
 
+/// Single-thread-owned, lock-free recorder backed by a dedicated per-thread SPSC ring buffer.
+///
+/// `ThreadRecorder` is `Send` but `!Sync`, so Rust enforces single-thread hot-path ownership
+/// at compile time. Dropping a `ThreadRecorder` retires its ring safely while the collector
+/// drains remaining samples and folds counters.
+pub struct ThreadRecorder {
+    producer: RingProducer,
+}
+
+impl ThreadRecorder {
+    /// Wait-free hot path: zero locks, zero heap allocations, zero syscalls, zero atomic RMWs.
+    /// Accepts any nonnegative integer observation value (unit-agnostic).
+    #[inline]
+    pub fn record(&self, handle: SeriesHandle, value: i64) -> bool {
+        self.producer.try_push(handle.id, value, 0)
+    }
+}
+
 struct Collector {
     ingress: Arc<ObservationIngress>,
-    buffers: Buffers,
+    state: CollectorState,
+    phase: Phase,
+    poll_interval: Duration,
     sender: Arc<Sender>,
     windows: WindowManager,
 }
 
 impl Collector {
-    fn new(ingress: Arc<ObservationIngress>, sender: Arc<Sender>, windows: WindowManager) -> Self {
+    fn new(
+        ingress: Arc<ObservationIngress>,
+        sender: Arc<Sender>,
+        windows: WindowManager,
+        poll_interval: Duration,
+    ) -> Self {
         Self {
             ingress,
-            buffers: Buffers::new(),
+            state: CollectorState::new(),
+            phase: Phase::Warming,
+            poll_interval,
             sender,
             windows,
         }
     }
 
+    fn drain(&mut self) {
+        self.state
+            .drain(&self.ingress, self.phase, &mut self.windows);
+    }
+
     fn run(mut self, mut boundary: i64, mut deadline: Instant, clock: impl Fn() -> i64) {
         loop {
-            match self.ingress.wait(deadline) {
-                Wake::Input => self.buffers.drain(&self.ingress, &mut self.windows),
+            match self.ingress.wait_step(deadline, self.poll_interval) {
+                Wake::Poll => self.drain(),
                 Wake::Deadline => {
                     let observed = clock();
                     let next = next_minute(observed);
@@ -84,18 +120,21 @@ impl Collector {
         }
     }
 
-    fn cut(&mut self, phase: Phase) {
-        self.buffers.cut(&self.ingress, phase, &mut self.windows);
-    }
-
     fn rotate_at(&mut self, boundary: i64, observed: i64) {
         if observed >= boundary + MINUTE_MS {
-            self.cut(Phase::Recovering);
+            self.drain();
             self.windows.discard();
+            if self.phase != Phase::Warming {
+                self.phase = Phase::Recovering;
+            }
             return;
         }
-        self.cut(Phase::Recording);
-        let rows = self.windows.rotate(boundary);
+        self.drain();
+        let was_recording = self.phase == Phase::Recording;
+        self.phase = Phase::Recording;
+        let rows = self
+            .state
+            .rotate(&self.ingress, boundary, &mut self.windows, was_recording);
         if !rows.is_empty() {
             self.sender.enqueue(Batch {
                 flush_id: Uuid::new_v4().to_string(),
@@ -108,7 +147,8 @@ impl Collector {
         if observed >= boundary {
             self.rotate_at(boundary, observed);
         }
-        self.cut(Phase::Stopped);
+        self.drain();
+        self.phase = Phase::Stopped;
         self.windows.discard();
         self.sender.close_queue();
     }
@@ -126,7 +166,7 @@ struct Shutdown {
     result: Result<(), CloseError>,
 }
 
-/// Records latency in local UTC minute windows. Share one reporter per process with `Arc`.
+/// Records observations in local UTC minute windows. Share one reporter per process with `Arc`.
 pub struct Reporter {
     ingress: Arc<ObservationIngress>,
     shutdown: Mutex<Shutdown>,
@@ -136,31 +176,37 @@ impl Reporter {
     pub fn new(config: Config) -> Result<Self, Error> {
         let config = config.normalize()?;
         let (host, env) = runtime_metadata(hostname::get(), std::env::var_os("APP_ENV"))?;
-        let series = config.max_active_series;
-        let pending = config.max_pending_batches;
+        let http_cfg = config.clone();
         Self::start_workers(
-            series,
-            pending,
-            move || HttpWriter::new(&config, host, env),
+            &config,
+            move || HttpWriter::new(&http_cfg, host, env),
             thread::Builder::new().name("report-api-collector".into()),
         )
     }
 
     fn start_workers<W: BatchWriter>(
-        series: usize,
-        pending: usize,
+        config: &Config,
         make_writer: impl FnOnce() -> Result<W, Error> + Send + 'static,
         rotation_builder: thread::Builder,
     ) -> Result<Self, Error> {
         let stats = Arc::new(StatsCounters::default());
-        let ingress = Arc::new(ObservationIngress::new(stats.clone()));
-        let sender = Arc::new(Sender::new(pending, stats.clone()));
+        let ingress = Arc::new(ObservationIngress::new(
+            config.max_active_series,
+            config.spsc_ring_capacity,
+            stats.clone(),
+        ));
+        let sender = Arc::new(Sender::new(config.max_pending_batches, stats.clone()));
         let worker_queue = sender.clone();
+        let sender_init = config.worker_thread_init.clone();
+        let collector_init = config.worker_thread_init.clone();
         let (startup, ready) = mpsc::channel();
         let (finished, done) = mpsc::channel();
         let delivery = thread::Builder::new()
             .name("report-api-sender".into())
             .spawn(move || {
+                if let Some(init) = sender_init {
+                    init.invoke(WorkerRole::Sender);
+                }
                 let setup = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -192,18 +238,23 @@ impl Reporter {
         let collector = Collector::new(
             ingress.clone(),
             sender.clone(),
-            WindowManager::new(series, stats),
+            WindowManager::new(config.max_active_series, stats),
+            config.collector_poll_interval,
         );
         let (boundary, deadline) = next_minute(now_ms());
-        let rotation =
-            match rotation_builder.spawn(move || collector.run(boundary, deadline, now_ms)) {
-                Ok(thread) => thread,
-                Err(e) => {
-                    sender.close_queue();
-                    let _ = delivery.join();
-                    return Err(Error(format!("start collector: {e}")));
-                }
-            };
+        let rotation = match rotation_builder.spawn(move || {
+            if let Some(init) = collector_init {
+                init.invoke(WorkerRole::Collector);
+            }
+            collector.run(boundary, deadline, now_ms);
+        }) {
+            Ok(thread) => thread,
+            Err(e) => {
+                sender.close_queue();
+                let _ = delivery.join();
+                return Err(Error(format!("start collector: {e}")));
+            }
+        };
         Ok(Self {
             ingress,
             shutdown: Mutex::new(Shutdown {
@@ -218,13 +269,31 @@ impl Reporter {
         })
     }
 
-    /// Enqueues an individual latency in microseconds and up to five positional tags.
+    /// Cold-path registration for ultra-low-latency recording.
+    /// Idempotent for identical `(metric_name, tags)`. Returned handles are `Copy` and thread-safe.
+    pub fn register_series<'a>(
+        &self,
+        metric_name: &str,
+        tags: impl Into<Tags<'a>>,
+    ) -> Result<SeriesHandle, Error> {
+        self.ingress.register_series(metric_name, tags.into())
+    }
+
+    /// Allocates and pre-faults a dedicated per-thread SPSC ring on the calling thread.
+    pub fn create_thread_recorder(&self) -> Result<ThreadRecorder, Error> {
+        Ok(ThreadRecorder {
+            producer: self.ingress.attach_ring()?,
+        })
+    }
+
+    /// Enqueues a nonnegative observation value and up to five positional tags via
+    /// the calling thread's SPSC ring and thread-local key cache.
     pub fn report<'a>(&self, interval_us: i64, metric_name: &str, tags: impl Into<Tags<'a>>) {
         self.ingress.report(interval_us, metric_name, tags.into());
     }
 
     pub fn stats(&self) -> ReporterStats {
-        self.ingress.stats.snapshot()
+        self.ingress.snapshot_stats()
     }
 
     /// Stops admission and drains completed batches. The first caller sets the wait budget.

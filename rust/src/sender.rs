@@ -28,12 +28,6 @@ pub(crate) enum WriteError {
 
 pub(crate) trait BatchWriter {
     async fn write(&mut self, batch: &Batch, abort: &Abort) -> Result<(), WriteError>;
-    fn close(self) -> Result<(), String>
-    where
-        Self: Sized,
-    {
-        Ok(())
-    }
 }
 
 // One sender waits at a time. Retain the cancellation across request headers,
@@ -130,17 +124,8 @@ impl Sender {
     }
 
     pub async fn run(&self, mut writer: impl BatchWriter) -> Result<(), String> {
-        let result = self.deliver(&mut writer).await;
-        match (result, writer.close()) {
-            (Err(run), Err(close)) => Err(format!("{run}; {close}")),
-            (run, Ok(())) => run,
-            (_, close) => close,
-        }
-    }
-
-    async fn deliver(&self, writer: &mut impl BatchWriter) -> Result<(), String> {
         while let Some(batch) = self.next().await {
-            self.write_batch(writer, &batch).await?;
+            self.write_batch(&mut writer, &batch).await?;
         }
         Ok(())
     }

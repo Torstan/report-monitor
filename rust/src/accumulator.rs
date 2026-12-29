@@ -5,7 +5,7 @@ use serde::Serialize;
 
 const MAX_TRACKABLE_US: i64 = 100_000_000;
 
-#[derive(Hash, Eq, PartialEq, Ord, PartialOrd, Serialize)]
+#[derive(Clone, Default, Hash, Eq, PartialEq, Ord, PartialOrd, Serialize)]
 pub(crate) struct SeriesKey {
     pub metric_name: CompactString,
     pub tags: [CompactString; 5],
@@ -17,6 +17,11 @@ impl SeriesKey {
             metric_name: name.into(),
             tags: tags.0.map(CompactString::from),
         }
+    }
+
+    #[inline]
+    pub fn matches(&self, name: &str, tags: Tags<'_>) -> bool {
+        self.metric_name == name && self.tags == tags.0
     }
 }
 

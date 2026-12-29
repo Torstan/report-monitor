@@ -18,7 +18,7 @@ pub(crate) fn batch(id: &str, rows: usize) -> Batch {
 struct Writer {
     ids: Arc<Mutex<Vec<String>>>,
     block: Arc<Notify>,
-    closed: bool,
+    dropped: Arc<AtomicBool>,
 }
 
 impl Writer {
@@ -26,12 +26,18 @@ impl Writer {
         Self {
             ids: Default::default(),
             block: Default::default(),
-            closed: false,
+            dropped: Default::default(),
         }
     }
 }
 
-impl BatchWriter for &mut Writer {
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.dropped.store(true, Release);
+    }
+}
+
+impl BatchWriter for Writer {
     async fn write(&mut self, batch: &Batch, abort: &Abort) -> Result<(), WriteError> {
         let id = &batch.flush_id;
         self.ids.lock().unwrap().push(id.clone());
@@ -44,11 +50,6 @@ impl BatchWriter for &mut Writer {
             _ => Ok(()),
         }
     }
-
-    fn close(self) -> Result<(), String> {
-        self.closed = true;
-        Ok(())
-    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -59,15 +60,17 @@ async fn retries_same_batch_seven_times_then_continues() {
     sender.enqueue(batch("rejected", 1));
     sender.enqueue(batch("healthy", 1));
     sender.close_queue();
-    let mut writer = Writer::new();
+    let writer = Writer::new();
+    let ids = writer.ids.clone();
+    let dropped = writer.dropped.clone();
     let start = tokio::time::Instant::now();
-    sender.run(&mut writer).await.unwrap();
+    sender.run(writer).await.unwrap();
     let elapsed = start.elapsed();
     assert!(elapsed >= Duration::from_secs(61) && elapsed <= Duration::from_secs(74));
     let mut expected = vec!["poison"; 7];
     expected.extend(["rejected", "healthy"]);
-    assert_eq!(*writer.ids.lock().unwrap(), expected);
-    assert!(writer.closed);
+    assert_eq!(*ids.lock().unwrap(), expected);
+    assert!(dropped.load(Acquire));
     let s = stats.snapshot();
     assert_eq!(
         (s.insert_attempts, s.insert_failures, s.insert_successes),
@@ -91,7 +94,7 @@ async fn eviction_spares_blocked_in_flight_and_keeps_newest() {
         let stats = Arc::new(StatsCounters::default());
         let sender = Sender::new(limit, stats.clone());
         sender.enqueue(batch("blocked", 2));
-        let mut writer = Writer::new();
+        let writer = Writer::new();
         let release = writer.block.clone();
         let ids = writer.ids.clone();
         let drive = async {
@@ -110,7 +113,7 @@ async fn eviction_spares_blocked_in_flight_and_keeps_newest() {
             sender.close_queue();
             release.notify_one();
         };
-        let (result, ()) = tokio::join!(sender.run(&mut writer), drive);
+        let (result, ()) = tokio::join!(sender.run(writer), drive);
         result.unwrap();
         let mut expected = vec!["blocked".to_owned()];
         expected.extend((1..=limit).map(|i| i.to_string()));
@@ -126,8 +129,9 @@ async fn abort_preserves_pending_work_and_last_failure() {
         sender.enqueue(batch("rejected", 1));
         sender.enqueue(batch(id, 2));
         sender.enqueue(batch("queued", 1));
-        let mut writer = Writer::new();
+        let writer = Writer::new();
         let ids = writer.ids.clone();
+        let dropped = writer.dropped.clone();
         let start = Instant::now();
         let abort = async {
             while ids.lock().unwrap().len() < 2 {
@@ -136,7 +140,7 @@ async fn abort_preserves_pending_work_and_last_failure() {
             sender.close_queue();
             sender.abort();
         };
-        let (err, ()) = tokio::join!(sender.run(&mut writer), abort);
+        let (err, ()) = tokio::join!(sender.run(writer), abort);
         let err = err.unwrap_err();
         assert!(err.contains("cancel"), "{err}");
         assert!(start.elapsed() < Duration::from_secs(1));
@@ -153,7 +157,7 @@ async fn abort_preserves_pending_work_and_last_failure() {
             (2, 3, 1)
         );
         assert_eq!(*ids.lock().unwrap(), ["rejected", id]);
-        assert!(writer.closed);
+        assert!(dropped.load(Acquire));
     }
 }
 
