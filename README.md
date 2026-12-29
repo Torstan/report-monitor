@@ -10,6 +10,47 @@ Create `metrics.realtime_metric` with the project schema and deploy the HTTP
 service before configuring the HTTP base URL in each SDK. [Table definition](init.sql)
 Give every metric a nonempty UTF-8 name. One invalid row rejects the whole batch.
 
+## Performance
+
+Both SDKs isolate application hot threads from HDR aggregation and minute-boundary
+rotation using per-thread lock-free SPSC rings (256-byte producer/consumer
+separation) and pre-registered `SeriesHandle` IDs (`ThreadRecorder::Record` in
+C++17, `ThreadRecorder::record` in `#![forbid(unsafe_code)]` Rust). Recording on
+the handle path performs **zero locks, zero heap allocations and zero syscalls**.
+
+### Same-environment C++ vs Safe Rust
+
+Measured strictly alternating inside the same Linux/arm64 container (Apple M5 Max
+host, 18 vCPU, `clang++ 14.0.6 -O3` vs `rustc 1.100.1 --release`, unified
+`SplitMix64` PRNG and `EmptyDriver` baseline; all 98 runs achieved `0` drops,
+100% accepted counts and exact sum conservation):
+
+| Benchmark | C++ (`D015`) | Safe Rust (`D016`) | Notes |
+| --- | :---: | :---: | --- |
+| Hot-path amortized latency (`Handle`, 1.6M calls) | **5.48 ns** | **5.88 ns** | `+0.40 ns` (`1.07×`), zero timer floor |
+| 4-thread net hot-path latency (`Handle`, minus timer floor) | **5.0 ns** | **4.9 ns** | Virtually tied |
+| 8-thread tail latency (`Handle`, 2M ops/s, 50 ms rotation) | P99 **167 ns**, P999 **250 ns**, P9999 **583 ns** | P99 **291 ns**, P999 **583 ns**, P9999 **1,000 ns** | Long tags; net mean `9.0 ns` vs `12.4 ns` |
+| 1M QPS pure SDK net CPU — `Handle` (20 threads × 10 ms) | **2.74%** (`6.07%` total) | **3.67%** (`7.00%` total) | Of 1 core, minus `~3.3%` `EmptyDriver` (paired diff `+0.47%`) |
+| 1M QPS pure SDK net CPU — `Legacy` (`Report()` / `report()`) | **7.47%** (`10.80%` total) | **9.53%** (`12.73%` total) | Reuses SPSC via thread-local key cache |
+| 1M QPS core peak RSS (ingress + window + HDR) | **6.95–7.38 MiB** | **6.51–7.60 MiB** | Excludes HTTP client libraries |
+
+### Platform highlights
+
+- **C++ (native Apple M5 Max)**: 8-thread 2M ops/s with 50 ms rotation achieves
+  **`6.0–6.2 ns`** mean, **`125 ns`** P99, **`250 ns`** P999, **`333–334 ns`**
+  P9999 and **`0`** hot-path heap allocations; 4-thread same-cluster (`mlock`)
+  reaches **`1.6 ns`** mean, **`42 ns`** P99 and **`542 ns`** P9999.
+- **Rust (`cargo bench`, Linux/arm64 container, `#![forbid(unsafe_code)]`)**:
+  `active_series_2000` **`4.4 ns/op`** (**`225.6M` ops/s**), `handle_single`
+  **`5.7 ns/op`** (**`115.3M` accepted/s**), `handle_uniform` (2,000 series)
+  **`7.5 ns/op`** (**`87.9M` accepted/s**) and `window_rotation_2000_series`
+  **`4.93 ms`** per minute rotation (`< 0.01%` of a 60 s window).
+
+These benchmarks measure the in-process recording, background HDR aggregation and
+window-rotation pipeline (excluding HTTP and ClickHouse network I/O). See the full
+methodology, hardware specs and per-round data in the
+[2026-12-29 benchmark report](test/load-test-report-2026-12-29.md).
+
 ## Local load test with Grafana
 
 Run the commands below from the `report-api` directory. The demo exposes the

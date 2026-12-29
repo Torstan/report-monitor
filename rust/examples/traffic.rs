@@ -1,4 +1,3 @@
-use rand::{rngs::StdRng, Rng, SeedableRng};
 use report_api::{Config, HttpConfig, Reporter};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
@@ -6,6 +5,15 @@ use std::sync::{
 };
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[inline(always)]
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
 
 fn parse_qps(mut args: impl Iterator<Item = String>) -> Result<u64, &'static str> {
     const USAGE: &str = "use --qps or -qps with a positive integer";
@@ -86,7 +94,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         for worker in 0..schedule.workers {
             let (reporter, total, stopped) = (&reporter, &total, &stopped);
             scope.spawn(move || {
-                let mut rng = StdRng::seed_from_u64(worker + 1);
+                let mut rng = worker + 1;
                 let mut remainder = 0;
                 let mut due = started + period;
                 while !stopped.load(Relaxed) {
@@ -100,19 +108,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         if stopped.load(Relaxed) {
                             break;
                         }
-                        if rng.gen_ratio(9, 10) {
-                            reporter.report(rng.gen_range(5_000..=250_000), "user_req", ["succ"]);
+                        let result = splitmix64(&mut rng) % 20;
+                        if result < 18 {
+                            let val = (5_000 + (splitmix64(&mut rng) % 245_001)) as i64;
+                            reporter.report(val, "user_req", ["succ"]);
                         } else {
-                            let reason = if rng.gen_bool(0.5) {
-                                "timeout"
-                            } else {
-                                "upstream"
-                            };
-                            reporter.report(
-                                rng.gen_range(100_000..=1_000_000),
-                                "user_req",
-                                ["fail", reason],
-                            );
+                            let reason = if result == 18 { "timeout" } else { "upstream" };
+                            let val = (100_000 + (splitmix64(&mut rng) % 900_001)) as i64;
+                            reporter.report(val, "user_req", ["fail", reason]);
                         }
                         made += 1;
                     }

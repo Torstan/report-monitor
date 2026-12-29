@@ -11,7 +11,6 @@
 #include <future>
 #include <iomanip>
 #include <iostream>
-#include <random>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -59,11 +58,16 @@ void PrintStats(const char* label, const report_api::ReporterStats& stats) {
               << " dropped_batches=" << stats.dropped_batches << std::endl;
 }
 
+inline uint64_t SplitMix64(uint64_t& state) noexcept {
+    uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
 void Produce(report_api::Reporter& reporter, uint64_t rate, unsigned worker,
              std::shared_future<Clock::time_point> start, std::atomic<uint64_t>& total) {
-    std::mt19937 rng(worker + 1);
-    std::uniform_int_distribution<int> outcome(0, 19);
-    std::uniform_int_distribution<int> success_us(5'000, 250'000), failure_us(100'000, 1'000'000);
+    uint64_t rng = static_cast<uint64_t>(worker) + 1;
     const report_api::Tags success{"succ"}, timeout{"fail", "timeout"}, upstream{"fail", "upstream"};
     const auto started = start.get();
     auto next = started + kTick;
@@ -79,9 +83,14 @@ void Produce(report_api::Reporter& reporter, uint64_t rate, unsigned worker,
         uint64_t sent = 0;
         for (; sent < budget && !stop_requested.load(std::memory_order_relaxed); ++sent) {
             if (sent % 64 == 0 && Clock::now() >= next) break;
-            const auto result = outcome(rng);
-            if (result < 18) reporter.Report(success_us(rng), kMetric, success);
-            else reporter.Report(failure_us(rng), kMetric, result == 18 ? timeout : upstream);
+            const uint64_t result = SplitMix64(rng) % 20;
+            if (result < 18) {
+                const int64_t val = static_cast<int64_t>(5'000 + (SplitMix64(rng) % 245'001));
+                reporter.Report(val, kMetric, success);
+            } else {
+                const int64_t val = static_cast<int64_t>(100'000 + (SplitMix64(rng) % 900'001));
+                reporter.Report(val, kMetric, result == 18 ? timeout : upstream);
+            }
         }
         total.fetch_add(sent, std::memory_order_relaxed);
     }
