@@ -7,17 +7,18 @@ services:
       CLICKHOUSE_PASSWORD: reporter_demo
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
     ports:
-      - "8123:8123"
-      - "19000:9000"
+      - "127.0.0.1:8123:8123"
+      - "127.0.0.1:19000:9000"
     volumes:
       - clickhouse-data:/var/lib/clickhouse
       - ./init.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
       - ./grafana/clickhouse-reader.sql:/docker-entrypoint-initdb.d/02-grafana-reader.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "clickhouse-client --user reporter --password reporter_demo --query 'SELECT 1'"]
+      test: ["CMD-SHELL", "clickhouse-client --user reporter --password reporter_demo --query 'SELECT 1' >/dev/null"]
       interval: 2s
       timeout: 3s
       retries: 30
+      start_period: 5s
 
   http-server:
     build: ./http-server

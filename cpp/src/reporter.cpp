@@ -184,8 +184,10 @@ struct Reporter::Impl {
                 }
             } else {
                 ingress.Drain(phase, windows);
+                const bool was_recording = (phase == ObservationIngress::Phase::recording);
                 phase = ObservationIngress::Phase::recording;
-                auto status = EnqueueWindow(*sender, ingress.Rotate(boundary, windows));
+                auto status =
+                    EnqueueWindow(*sender, ingress.Rotate(boundary, windows, was_recording));
                 if (!status.ok()) return status;
             }
             if (stopping) return {};

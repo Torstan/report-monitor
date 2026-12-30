@@ -48,13 +48,13 @@ void WindowAdmissionAndDiscard() {
   const SeriesKey d{"response", {"aa"}};
   const SeriesKey next{"other", {}};
   ingress.Drain(ObservationIngress::Phase::warming, windows);
-  CHECK(ingress.Rotate(60'000, windows).empty());
+  CHECK(ingress.Rotate(60'000, windows, false).empty());
   for (const auto& key : {d, b, c, a}) ingress.Push(3, key.metric_name, key.tags);
   ingress.Drain(ObservationIngress::Phase::recording, windows);
   for (int i = 0; i < 2; ++i) ingress.Push(3, next.metric_name, next.tags);
   for (int64_t value : {0, 10}) ingress.Push(value, a.metric_name, a.tags);
   ingress.Drain(ObservationIngress::Phase::recording, windows);
-  auto rows = ingress.Rotate(120'000, windows);
+  auto rows = ingress.Rotate(120'000, windows, true);
   CHECK(rows.size() == 4);
   CHECK(rows[0].key == a && rows[1].key == b && rows[2].key == c && rows[3].key == d);
   CHECK(rows[0].timestamp_ms_utc == 60'000 && rows[0].count == 3 && rows[0].sum == 13);
@@ -77,7 +77,7 @@ void ConcurrentAdmissionAndUpdates() {
   ObservationIngress ingress(4, kDefaultSpscRingCapacity, stats);
   const SeriesKey hot{"hot", {}};
   ingress.Drain(ObservationIngress::Phase::warming, windows);
-  ingress.Rotate(0, windows);
+  ingress.Rotate(0, windows, false);
   ingress.Push(7, hot.metric_name, hot.tags);
   ingress.Drain(ObservationIngress::Phase::recording, windows);
   constexpr int workers = 12;
@@ -98,7 +98,7 @@ void ConcurrentAdmissionAndUpdates() {
   auto snapshot = stats.Snapshot();
   ingress.SnapshotIngressStats(snapshot);
   CHECK(snapshot.active_series == 4 && snapshot.dropped_new_series == workers - 3);
-  const auto rows = ingress.Rotate(60'000, windows);
+  const auto rows = ingress.Rotate(60'000, windows, true);
   CHECK(rows.size() == 4 && rows.back().key == hot);
   CHECK(rows.back().count == 1 + workers * per_worker && rows.back().sum == 7 * rows.back().count);
   CHECK(snapshot.accepted_observations == static_cast<uint64_t>(rows.back().count + 3));
@@ -109,7 +109,7 @@ void ReportsAcrossRotationAndDiscard() {
   WindowManager windows(1, stats);
   ObservationIngress ingress(1, kDefaultSpscRingCapacity, stats);
   ingress.Drain(ObservationIngress::Phase::warming, windows);
-  ingress.Rotate(0, windows);
+  ingress.Rotate(0, windows, false);
   const SeriesKey key{"hot", {}};
   constexpr int workers = 4;
   constexpr int per_worker = 4'000;
@@ -126,7 +126,7 @@ void ReportsAcrossRotationAndDiscard() {
   int64_t flushed = 0;
   auto rotate = [&](int64_t boundary) {
     ingress.Drain(ObservationIngress::Phase::recording, windows);
-    for (const auto& row : ingress.Rotate(boundary, windows)) {
+    for (const auto& row : ingress.Rotate(boundary, windows, true)) {
       CHECK(row.key == key && row.sum == row.count * 7);
       flushed += row.count;
     }
@@ -150,7 +150,7 @@ void HandleAndLegacyShareSeriesSlot() {
   StatsCounters stats;
   WindowManager windows(4, stats);
   ObservationIngress ingress(4, 16, stats);
-  ingress.Rotate(60'000, windows);
+  ingress.Rotate(60'000, windows, false);
 
   SeriesHandle h{};
   CHECK_OK(ingress.RegisterSeries("mem_mb", {"node1"}, &h));
@@ -164,7 +164,7 @@ void HandleAndLegacyShareSeriesSlot() {
   ring->Retire();
 
   ingress.Drain(ObservationIngress::Phase::recording, windows);
-  const auto rows = ingress.Rotate(120'000, windows);
+  const auto rows = ingress.Rotate(120'000, windows, true);
   CHECK(rows.size() == 1);
   CHECK(rows[0].key.metric_name == "mem_mb" && rows[0].key.tags[0] == "node1");
   CHECK(rows[0].count == 3 && rows[0].sum == 128 + 256 + 512);
@@ -175,7 +175,7 @@ void ConcurrentDynamicRegistrationWhileDraining() {
   StatsCounters stats;
   WindowManager windows(512, stats);
   ObservationIngress ingress(512, kDefaultSpscRingCapacity, stats);
-  ingress.Rotate(60'000, windows);
+  ingress.Rotate(60'000, windows, false);
 
   std::atomic<bool> done{false};
   constexpr int workers = 4;
@@ -199,7 +199,7 @@ void ConcurrentDynamicRegistrationWhileDraining() {
   done.store(true, std::memory_order_release);
   consumer.join();
 
-  const auto rows = ingress.Rotate(120'000, windows);
+  const auto rows = ingress.Rotate(120'000, windows, true);
   CHECK(rows.size() == workers * keys_per_worker);
   CHECK(stats.Snapshot().accepted_observations == workers * keys_per_worker);
 }
@@ -210,7 +210,7 @@ void DynamicIdReclamationAcrossWindows() {
   // registry_capacity_ = max(4 * 4, 1024) = 1024. Submit 1,200 unique dynamic keys across
   // 300 windows (4 per window) to prove inactive dynamic IDs are reclaimed and reused.
   ObservationIngress ingress(4, kDefaultSpscRingCapacity, stats);
-  ingress.Rotate(60'000, windows);
+  ingress.Rotate(60'000, windows, false);
 
   int64_t ts = 60'000;
   for (int w = 0; w < 300; ++w) {
@@ -219,7 +219,7 @@ void DynamicIdReclamationAcrossWindows() {
     }
     ingress.Drain(ObservationIngress::Phase::recording, windows);
     ts += 60'000;
-    const auto rows = ingress.Rotate(ts, windows);
+    const auto rows = ingress.Rotate(ts, windows, true);
     CHECK(rows.size() == 4);
   }
   auto snapshot = stats.Snapshot();
@@ -232,7 +232,7 @@ void PinnedHandlesProtectedFromDynamicFlood() {
   StatsCounters stats;
   WindowManager windows(4, stats);
   ObservationIngress ingress(4, kDefaultSpscRingCapacity, stats);
-  ingress.Rotate(60'000, windows);
+  ingress.Rotate(60'000, windows, false);
 
   SeriesHandle h1{}, h2{};
   CHECK_OK(ingress.RegisterSeries("pinned_a", {"p"}, &h1));
@@ -254,7 +254,7 @@ void PinnedHandlesProtectedFromDynamicFlood() {
   ring->Retire();
   ingress.Drain(ObservationIngress::Phase::recording, windows);
 
-  const auto rows = ingress.Rotate(120'000, windows);
+  const auto rows = ingress.Rotate(120'000, windows, true);
   CHECK(rows.size() == 4);
   bool saw_a = false, saw_b = false;
   for (const auto& r : rows) {
@@ -262,6 +262,65 @@ void PinnedHandlesProtectedFromDynamicFlood() {
     if (r.key.metric_name == "pinned_b" && r.sum == 200) saw_b = true;
   }
   CHECK(saw_a && saw_b);
+}
+
+void WarmUpAndLateDynamicKeysSurviveRotationGracePeriod() {
+  StatsCounters stats;
+  WindowManager windows(16, stats);
+  ObservationIngress ingress(16, 128, stats);
+
+  // 1. Report during warm-up so the producer caches dynamic ID (gen=1).
+  CHECK(ingress.Push(10, "warm_key", {"succ"}));
+  ingress.Drain(ObservationIngress::Phase::warming, windows);
+  // In-flight sample pushed right across the warming -> recording transition.
+  CHECK(ingress.Push(42, "warm_key", {"succ"}));
+  CHECK(ingress.Rotate(60'000, windows, false).empty());
+
+  // 2. Register a brand-new dynamic key right between Drain() and a recording Rotate().
+  ingress.Drain(ObservationIngress::Phase::recording, windows);
+  CHECK(ingress.Push(99, "late_key", {"succ"}));
+  const auto first = ingress.Rotate(120'000, windows, true);
+  CHECK(first.size() == 1);
+  CHECK(first[0].key.metric_name == "warm_key" && first[0].sum == 42);
+
+  // late_key must survive the 1-window grace period and record in the next window with zero loss.
+  ingress.Drain(ObservationIngress::Phase::recording, windows);
+  const auto second = ingress.Rotate(180'000, windows, true);
+  CHECK(second.size() == 1);
+  CHECK(second[0].key.metric_name == "late_key" && second[0].sum == 99);
+  CHECK(stats.Snapshot().dropped_observations == 0);
+
+  // 3. After two consecutive inactive recording rotations, late_key (id=1, gen=1) is reclaimed;
+  // a stale-generation dynamic sample must be counted in dropped_observations rather than vanished.
+  CHECK(ingress.Rotate(240'000, windows, true).empty());
+  CHECK(ingress.Rotate(300'000, windows, true).empty());
+  std::shared_ptr<SpscRing> ring;
+  CHECK_OK(ingress.AttachRing(&ring));
+  CHECK(ring->TryPush(/*series_id=*/1, 77, /*generation=*/1));
+  ring->Retire();
+  ingress.Drain(ObservationIngress::Phase::recording, windows);
+  CHECK(stats.Snapshot().dropped_observations == 1);
+}
+
+void MidWindowPromotionToPinnedDoesNotDoubleCountQuota() {
+  StatsCounters stats;
+  WindowManager windows(2, stats);
+  ObservationIngress ingress(2, 128, stats);
+  ingress.Rotate(60'000, windows, false);
+
+  // Admit dynamic key A first, then promote A to pinned mid-window without sending
+  // another sample for A before dynamic key B arrives.
+  CHECK(ingress.Push(5, "series_a", {}));
+  ingress.Drain(ObservationIngress::Phase::recording, windows);
+  SeriesHandle h_a{};
+  CHECK_OK(ingress.RegisterSeries("series_a", {}, &h_a));
+  CHECK(h_a.valid());
+
+  // Second dynamic key B must still fit in the remaining slot (limit = 2: 1 pinned A + 1 dynamic B).
+  CHECK(ingress.Push(7, "series_b", {}));
+  ingress.Drain(ObservationIngress::Phase::recording, windows);
+  const auto snap = stats.Snapshot();
+  CHECK(snap.active_series == 2 && snap.dropped_new_series == 0);
 }
 
 }  // namespace
@@ -275,4 +334,6 @@ int main() {
   ConcurrentDynamicRegistrationWhileDraining();
   DynamicIdReclamationAcrossWindows();
   PinnedHandlesProtectedFromDynamicFlood();
+  WarmUpAndLateDynamicKeysSurviveRotationGracePeriod();
+  MidWindowPromotionToPinnedDoesNotDoubleCountQuota();
 }

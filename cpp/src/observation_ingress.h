@@ -84,7 +84,6 @@ public:
         return cons_.read_idx.load(std::memory_order_relaxed) ==
                prod_.write_idx.load(std::memory_order_acquire);
     }
-    bool IsClosed() const noexcept { return closed_owner_->load(std::memory_order_acquire); }
 
     uint64_t DroppedFull() const noexcept {
         return prod_.local_dropped_full.load(std::memory_order_relaxed);
@@ -148,7 +147,8 @@ public:
 
     // Collector-only methods (single consumer thread).
     void Drain(Phase phase, WindowManager& windows);
-    std::vector<MetricRow> Rotate(int64_t boundary_ms_utc, WindowManager& windows);
+    std::vector<MetricRow> Rotate(int64_t boundary_ms_utc, WindowManager& windows,
+                                  bool reclaim_dynamic);
 
     // Cold-path stats overlay (aggregates per-ring local drop/invalid counters).
     void SnapshotIngressStats(ReporterStats& out) const;
@@ -169,9 +169,10 @@ private:
     // Must hold registry_mu_. Strong exception guarantee on std::bad_alloc.
     ResolvedId AllocateSlotLocked(SeriesKey&& key, bool pin);
     ResolvedId ResolveOrRegisterDynamic(std::string_view metric_name, const Tags& tags);
-    void ReclaimInactiveDynamic(const std::vector<uint32_t>& active_in_closed_window);
+    void ReclaimInactiveDynamic(const std::vector<uint32_t>& active_in_closed_window,
+                                WindowManager& windows);
     void SyncPendingRings();
-    void SyncCollectorMeta();
+    void SyncCollectorMeta(WindowManager& windows);
 
     const uint64_t instance_id_;
     const size_t max_active_series_;
@@ -197,7 +198,7 @@ private:
     size_t collector_pinned_count_ = 0;
     std::vector<SeriesKey> collector_keys_;
     std::vector<uint32_t> collector_generations_;
-    std::vector<uint8_t> collector_flags_;          // bit 0 = allocated, bit 1 = pinned, bit 2 = active
+    std::vector<uint8_t> collector_flags_;          // bit 0 = allocated, bit 1 = pinned, bit 2 = inactive_once, bit 3 = active
     std::vector<uint32_t> collector_active_ids_;    // reusable scratch buffer swapped with WindowManager
 
     // Ring ownership list (protected by rings_mu_ on attach, retirement cleanup and Stats()).
