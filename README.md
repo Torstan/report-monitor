@@ -552,8 +552,12 @@ The Grafana filter check uses the local Grafana login and inline ClickHouse
 rows. It checks the displayed names, encoded values and QPS results for each
 filter, including a literal `__all__` and a backslash. [Filter regression](test/test_grafana_filters.py)
 
-The SDK integration cases wait for a real complete UTC minute, which can take
-two minutes. Use separate CMake build directories with
+The SDK integration cases wait for complete UTC minutes (`ingest_integration`
+takes up to two minutes; `token_bucket_e2e` drives fixed-QPS `ThreadRecorder`
+and `Report` traffic through a token bucket for two complete UTC minutes,
+default `10000` QPS via `REPORT_API_E2E_QPS`, and reconciles QPS accuracy,
+exact ClickHouse totals and cross-boundary dynamic keys). Both skip when
+`REPORT_API_TEST_INGEST_URL` is unset. Use separate CMake build directories with
 `-DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"`
 or `-DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer"` to repeat
 CTest under the sanitizers. The traffic demo uses the shared dashboard with

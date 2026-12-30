@@ -293,6 +293,46 @@ void TimerExpiryAfterClockCorrection() {
     CHECK(reporter->Stats().dropped_partial_window_observations == 1);
 }
 
+void EarlyTimerExpiryDoesNotScheduleMicroWindow() {
+    Clock clock;
+    auto timing = clock.Timing();
+    const auto base_wait = timing.rotation_wait;
+    std::vector<std::chrono::milliseconds> delays;
+    std::mutex delays_mu;
+    timing.rotation_wait = [&](auto delay, const auto& stop) {
+        {
+            std::lock_guard lock(delays_mu);
+            delays.push_back(delay);
+        }
+        return base_wait(delay, stop);
+    };
+    int closes = 0;
+    std::vector<MetricRow> rows;
+    auto writer = std::make_unique<Writer>([&](const PendingBatch& batch) {
+        rows.insert(rows.end(), batch.rows.begin(), batch.rows.end());
+        return WriteOutcome{};
+    }, closes);
+    std::unique_ptr<Reporter> reporter;
+    CHECK_OK(ReporterFactory::Create(ConfigForTest(), std::move(writer), timing, &reporter));
+    clock.Advance(60'000);
+    reporter->Report(7, "win1");
+    // Simulate a 1 ms early wake (steady_clock vs system_clock drift / truncation).
+    // The reporter must close [60'000, 120'000) and schedule the next boundary at 180'000
+    // (~60 s later), NOT reschedule 120'000 just 1 ms away.
+    clock.Advance(119'999);
+    {
+        std::lock_guard lock(delays_mu);
+        CHECK(!delays.empty());
+        CHECK(delays.back() >= 59s);
+    }
+    reporter->Report(11, "win2");
+    clock.Advance(180'000);
+    CHECK_OK(reporter->Close());
+    CHECK(rows.size() == 2);
+    CHECK(rows[0].key.metric_name == "win1" && rows[0].timestamp_ms_utc == 60'000 && rows[0].sum == 7);
+    CHECK(rows[1].key.metric_name == "win2" && rows[1].timestamp_ms_utc == 120'000 && rows[1].sum == 11);
+}
+
 void SteadyTimerWakesAcrossBackwardStep() {
     // Use the production condition-variable timer. A 60 s wall-clock rollback
     // during the initial 50 ms sleep must not delay activation of the window.
@@ -494,6 +534,7 @@ int main() {
     ConcurrentClose();
     SparseInputWakesCollector();
     TimerExpiryAfterClockCorrection();
+    EarlyTimerExpiryDoesNotScheduleMicroWindow();
     SteadyTimerWakesAcrossBackwardStep();
     ThreadRecorderAndRetiredRingCounters();
     ThreadRecorderSaturationAndRetiredDropAccounting();

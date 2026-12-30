@@ -61,6 +61,7 @@ using namespace std::chrono;
 
 namespace {
 constexpr int64_t kMinuteMs = 60'000;
+constexpr int64_t kMaxEarlySlewMs = 1'000;
 
 int64_t NowMs() {
     return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
@@ -174,8 +175,12 @@ struct Reporter::Impl {
 
             // Elapsed time wakes the timer even when the wall clock moves back.
             // Sample the next UTC boundary before snapshotting the old window.
-            const auto next = NextMinuteMs(observed);
-            due = steady_clock::now() + milliseconds(next - observed);
+            // If the steady timer fired slightly before wall time crossed `boundary`,
+            // advance past `boundary` to avoid scheduling an immediate micro-window.
+            auto next = NextMinuteMs(observed);
+            if (next == boundary) next = boundary + kMinuteMs;
+            const auto wait_ms = std::min(next - observed, kMinuteMs + kMaxEarlySlewMs);
+            due = steady_clock::now() + milliseconds(wait_ms);
             if (observed - boundary >= kMinuteMs) {
                 ingress.Drain(phase, windows);
                 windows.Discard();

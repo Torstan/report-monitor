@@ -203,6 +203,59 @@ fn elapsed_deadline_fires_even_when_the_wall_clock_moves_back() {
 }
 
 #[test]
+fn early_deadline_before_boundary_does_not_flush_a_micro_window() {
+    use std::sync::atomic::AtomicI64;
+
+    let mut c = collector();
+    let ingress = c.ingress.clone();
+    // Open window [60_000, 120_000) and record one sample in it.
+    c.rotate_at(60_000, 60_000);
+    ingress.report(7, "win1", Tags::default());
+    c.drain();
+
+    // Deadline fires 1 ms before the nominal 120_000 wall-clock boundary, then wall clock
+    // immediately crosses to 120_005. Must flush win1 once and wait ~60 s for 180_000,
+    // NOT reschedule 120_000 1 ms later and flush a bogus micro-window.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let wall_ms = Arc::new(AtomicI64::new(119_999));
+    let calls_c = calls.clone();
+    let wall_c = wall_ms.clone();
+    let worker = thread::spawn(move || {
+        c.run(
+            120_000,
+            Instant::now() + Duration::from_millis(5),
+            move || {
+                let n = calls_c.fetch_add(1, Ordering::Relaxed);
+                if n == 0 {
+                    119_999
+                } else {
+                    wall_c.load(Ordering::Relaxed)
+                }
+            },
+        );
+    });
+
+    let limit = Instant::now() + Duration::from_secs(2);
+    while ingress.snapshot_stats().pending_batches < 1 && Instant::now() < limit {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(ingress.snapshot_stats().pending_batches, 1);
+
+    // Advance wall clock past 120_000 and report into the new [120_000, 180_000) window.
+    wall_ms.store(120_005, Ordering::Relaxed);
+    ingress.report(11, "win2", Tags::default());
+    thread::sleep(Duration::from_millis(30));
+
+    // Must still have only 1 completed batch (win1); win2 must remain in the open window.
+    assert_eq!(ingress.snapshot_stats().pending_batches, 1);
+    ingress.stop();
+    worker.join().unwrap();
+    let s = ingress.snapshot_stats();
+    assert_eq!(s.pending_batches, 1);
+    assert_eq!(s.dropped_partial_window_observations, 1);
+}
+
+#[test]
 fn close_cancels_a_real_in_flight_http_request() {
     use std::io::{BufRead, BufReader, Read};
     use std::net::TcpListener;

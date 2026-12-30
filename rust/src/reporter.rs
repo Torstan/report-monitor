@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 const MINUTE_MS: i64 = 60_000;
+const MAX_EARLY_SLEW_MS: i64 = 1_000;
 
 fn now_ms() -> i64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
@@ -27,6 +28,15 @@ fn next_minute(observed: i64) -> (i64, Instant) {
         observed + delay,
         Instant::now() + Duration::from_millis(delay as u64),
     )
+}
+
+fn next_minute_after(boundary: i64, observed: i64) -> (i64, Instant) {
+    let mut next = observed + (MINUTE_MS - observed.rem_euclid(MINUTE_MS));
+    if next == boundary {
+        next = boundary + MINUTE_MS;
+    }
+    let delay = (next - observed).min(MINUTE_MS + MAX_EARLY_SLEW_MS);
+    (next, Instant::now() + Duration::from_millis(delay as u64))
 }
 
 fn runtime_metadata(
@@ -108,7 +118,7 @@ impl Collector {
                 Wake::Poll => self.drain(),
                 Wake::Deadline => {
                     let observed = clock();
-                    let next = next_minute(observed);
+                    let next = next_minute_after(boundary, observed);
                     self.rotate_at(boundary, observed);
                     (boundary, deadline) = next;
                 }
