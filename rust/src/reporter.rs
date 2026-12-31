@@ -1,42 +1,23 @@
+use crate::collector::{next_boundary_after, next_minute_ms, Collector, MINUTE_MS};
 use crate::http_writer::HttpWriter;
-use crate::ingress::{CollectorState, ObservationIngress, Phase, RingProducer, Wake};
+use crate::ingress::{ObservationIngress, RingProducer, Wake};
 use crate::sender::{Batch, BatchWriter, Sender};
+use crate::stats::StatsCounters;
 use crate::types::{
     CloseError, Config, Error, ReporterStats, SeriesHandle, Tags, WorkerRole, DEFAULT_TIMEOUT,
 };
 #[cfg(test)]
 use crate::types::{DEFAULT_COLLECTOR_POLL_INTERVAL, DEFAULT_SPSC_RING_CAPACITY};
-use crate::window::{StatsCounters, WindowManager};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{atomic::Ordering::Relaxed, mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
-
-const MINUTE_MS: i64 = 60_000;
-const MAX_EARLY_SLEW_MS: i64 = 1_000;
 
 fn now_ms() -> i64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(elapsed) => elapsed.as_millis() as i64,
         Err(before) => -(before.duration().as_millis() as i64),
     }
-}
-
-fn next_minute(observed: i64) -> (i64, Instant) {
-    let delay = MINUTE_MS - observed.rem_euclid(MINUTE_MS);
-    (
-        observed + delay,
-        Instant::now() + Duration::from_millis(delay as u64),
-    )
-}
-
-fn next_minute_after(boundary: i64, observed: i64) -> (i64, Instant) {
-    let mut next = observed + (MINUTE_MS - observed.rem_euclid(MINUTE_MS));
-    if next == boundary {
-        next = boundary + MINUTE_MS;
-    }
-    let delay = (next - observed).min(MINUTE_MS + MAX_EARLY_SLEW_MS);
-    (next, Instant::now() + Duration::from_millis(delay as u64))
 }
 
 fn runtime_metadata(
@@ -81,35 +62,26 @@ impl ThreadRecorder {
     }
 }
 
-struct Collector {
+struct RotationWorker {
     ingress: Arc<ObservationIngress>,
-    state: CollectorState,
-    phase: Phase,
+    collector: Collector,
     poll_interval: Duration,
     sender: Arc<Sender>,
-    windows: WindowManager,
 }
 
-impl Collector {
-    fn new(
-        ingress: Arc<ObservationIngress>,
-        sender: Arc<Sender>,
-        windows: WindowManager,
-        poll_interval: Duration,
-    ) -> Self {
+impl RotationWorker {
+    fn new(ingress: Arc<ObservationIngress>, sender: Arc<Sender>, poll_interval: Duration) -> Self {
+        let collector = Collector::new(ingress.clone());
         Self {
             ingress,
-            state: CollectorState::new(),
-            phase: Phase::Warming,
+            collector,
             poll_interval,
             sender,
-            windows,
         }
     }
 
     fn drain(&mut self) {
-        self.state
-            .drain(&self.ingress, self.phase, &mut self.windows);
+        self.collector.drain();
     }
 
     fn run(mut self, mut boundary: i64, mut deadline: Instant, clock: impl Fn() -> i64) {
@@ -118,9 +90,10 @@ impl Collector {
                 Wake::Poll => self.drain(),
                 Wake::Deadline => {
                     let observed = clock();
-                    let next = next_minute_after(boundary, observed);
+                    let (next_boundary, wait_ms) = next_boundary_after(boundary, observed);
+                    deadline = Instant::now() + Duration::from_millis(wait_ms);
                     self.rotate_at(boundary, observed);
-                    (boundary, deadline) = next;
+                    boundary = next_boundary;
                 }
                 Wake::Stop => {
                     self.finish(boundary, clock());
@@ -131,20 +104,12 @@ impl Collector {
     }
 
     fn rotate_at(&mut self, boundary: i64, observed: i64) {
+        self.collector.drain();
         if observed >= boundary + MINUTE_MS {
-            self.drain();
-            self.windows.discard();
-            if self.phase != Phase::Warming {
-                self.phase = Phase::Recovering;
-            }
+            self.collector.miss_window();
             return;
         }
-        self.drain();
-        let was_recording = self.phase == Phase::Recording;
-        self.phase = Phase::Recording;
-        let rows = self
-            .state
-            .rotate(&self.ingress, boundary, &mut self.windows, was_recording);
+        let rows = self.collector.rotate_window(boundary);
         if !rows.is_empty() {
             self.sender.enqueue(Batch {
                 flush_id: Uuid::new_v4().to_string(),
@@ -157,9 +122,7 @@ impl Collector {
         if observed >= boundary {
             self.rotate_at(boundary, observed);
         }
-        self.drain();
-        self.phase = Phase::Stopped;
-        self.windows.discard();
+        self.collector.discard_and_stop();
         self.sender.close_queue();
     }
 }
@@ -245,18 +208,19 @@ impl Reporter {
             let _ = delivery.join();
             return Err(error);
         }
-        let collector = Collector::new(
+        let worker = RotationWorker::new(
             ingress.clone(),
             sender.clone(),
-            WindowManager::new(config.max_active_series, stats),
             config.collector_poll_interval,
         );
-        let (boundary, deadline) = next_minute(now_ms());
+        let now = now_ms();
+        let boundary = next_minute_ms(now);
+        let deadline = Instant::now() + Duration::from_millis((boundary - now) as u64);
         let rotation = match rotation_builder.spawn(move || {
             if let Some(init) = collector_init {
                 init.invoke(WorkerRole::Collector);
             }
-            collector.run(boundary, deadline, now_ms);
+            worker.run(boundary, deadline, now_ms);
         }) {
             Ok(thread) => thread,
             Err(e) => {
@@ -306,6 +270,17 @@ impl Reporter {
         self.ingress.snapshot_stats()
     }
 
+    #[cfg(test)]
+    fn enqueue_for_test(&self, batch: Batch) {
+        let shutdown = self.shutdown.lock().unwrap();
+        shutdown
+            .workers
+            .as_ref()
+            .expect("reporter open")
+            .sender
+            .enqueue(batch);
+    }
+
     /// Stops admission and drains completed batches. The first caller sets the wait budget.
     pub fn close(&self, timeout: Option<Duration>) -> Result<(), CloseError> {
         let mut shutdown = self.shutdown.lock().unwrap();
@@ -334,7 +309,7 @@ impl Reporter {
             Ok(Err(err)) => errors.push(err),
             Err(_) => errors.push("sender panicked".into()),
         }
-        let pending = self.stats().pending_batches;
+        let pending = self.ingress.stats().pending_batches.load(Relaxed);
         if pending > 0 {
             let label = if pending == 1 { "batch" } else { "batches" };
             errors.push(format!("{pending} unsent {label}"));

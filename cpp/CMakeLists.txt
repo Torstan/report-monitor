@@ -20,7 +20,7 @@ if(NOT TARGET hdr_histogram::hdr_histogram)
 endif()
 
 add_library(report_api STATIC
-    src/accumulator.cpp src/window_manager.cpp src/observation_ingress.cpp
+    src/accumulator.cpp src/collector.cpp src/observation_ingress.cpp
     src/http_writer.cpp src/sender.cpp src/reporter.cpp)
 target_compile_features(report_api PUBLIC cxx_std_17)
 target_include_directories(report_api PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")

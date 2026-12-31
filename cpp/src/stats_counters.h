@@ -8,8 +8,8 @@
 
 namespace report_api::detail {
 
-// Collector and delivery counters. Ring-local dropped_queue_full_observations and
-// ThreadRecorder invalid_intervals are overlaid by ObservationIngress::SnapshotIngressStats.
+// Shared collector and delivery counters. Call ObservationIngress::SnapshotStats()
+// for a complete ReporterStats snapshot including ring-local drops and invalid intervals.
 class StatsCounters {
 public:
     std::atomic<uint64_t> accepted_observations{0}, dropped_partial_window_observations{0};
@@ -31,7 +31,8 @@ public:
         last_insert_error_.clear();
     }
 
-    ReporterStats Snapshot() const {
+    // Returns shared collector/delivery counters only (omits per-ring local counters).
+    ReporterStats SnapshotShared() const {
         ReporterStats stats;
         stats.accepted_observations = accepted_observations.load();
         stats.dropped_partial_window_observations = dropped_partial_window_observations.load();

@@ -1,5 +1,5 @@
 #include "reporter_internal.h"
-#include "observation_ingress.h"
+#include "collector.h"
 
 #include <unistd.h>
 
@@ -60,15 +60,8 @@ using namespace detail;
 using namespace std::chrono;
 
 namespace {
-constexpr int64_t kMinuteMs = 60'000;
-constexpr int64_t kMaxEarlySlewMs = 1'000;
-
 int64_t NowMs() {
     return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
-}
-
-int64_t NextMinuteMs(int64_t now) {
-    return (floor<minutes>(milliseconds(now)) + minutes(1)) / milliseconds(1);
 }
 
 Status EnqueueWindow(SenderCore& sender, std::vector<MetricRow> rows) {
@@ -123,7 +116,7 @@ struct Reporter::Impl {
     Impl(const Config& cfg, std::unique_ptr<BatchWriter> writer, RetryDelay retry_delay)
         : ingress(static_cast<size_t>(cfg.max_active_series), cfg.spsc_ring_capacity, stats,
                   cfg.lock_ring_memory),
-          windows(cfg.max_active_series, stats),
+          collector(ingress),
           sender(std::make_unique<SenderCore>(cfg.max_pending_batches, stats, std::move(writer),
                                               std::move(retry_delay))),
           poll_interval(cfg.collector_poll_interval),
@@ -131,78 +124,56 @@ struct Reporter::Impl {
 
     StatsCounters stats;
     ObservationIngress ingress;
-    WindowManager windows;
+    Collector collector;
     std::unique_ptr<SenderCore> sender;
     microseconds poll_interval;
     std::function<void(WorkerRole)> worker_thread_init;
-    ObservationIngress::Phase phase = ObservationIngress::Phase::warming;  // Collector thread only.
     std::thread rotation_thread, sender_thread;
-    std::mutex state_mu, close_mu;
-    std::condition_variable state_changed;
+    std::mutex close_done_mu, close_mu;
+    std::condition_variable close_done_cv;
     bool sender_done = false;
     Status rotation_status, sender_status, close_status;
 
-    void Stop() {
-        {
-            std::lock_guard lock(state_mu);
-            ingress.MarkClosed();
+    void Stop() { ingress.Stop(); }
+
+    Status RotateAt(int64_t boundary, int64_t observed) {
+        collector.Drain();
+        if (observed - boundary >= kMinuteMs) {
+            collector.MissWindow();
+            return {};
         }
-        state_changed.notify_all();
+        return EnqueueWindow(*sender, collector.RotateWindow(boundary));
     }
 
-    Status Rotate(const WorkerTiming& timing, int64_t boundary, steady_clock::time_point due) {
-        const WaitForStop wait_for_stop = [&](milliseconds delay) {
-            const auto deadline = steady_clock::now() + delay;
-            while (!ingress.IsClosed()) {
-                ingress.Drain(phase, windows);
-                const auto now = steady_clock::now();
-                if (now >= deadline) break;
-                const auto remaining = duration_cast<microseconds>(deadline - now);
-                const auto step = std::min(poll_interval, std::max(microseconds{1}, remaining));
-                std::unique_lock lock(state_mu);
-                state_changed.wait_for(lock, step, [&] { return ingress.IsClosed(); });
-            }
-            return ingress.IsClosed();
+    Status RunCollector(const WorkerTiming& timing, int64_t boundary,
+                        steady_clock::time_point deadline) {
+        const DefaultWaitStep default_wait = [&](steady_clock::time_point d) {
+            return ingress.WaitStep(d, poll_interval);
         };
         for (;;) {
-            const auto delay =
-                std::max(milliseconds::zero(), ceil<milliseconds>(due - steady_clock::now()));
-            const bool stopping =
-                timing.rotation_wait ? timing.rotation_wait(delay, wait_for_stop)
-                                     : wait_for_stop(delay);
+            const auto wake =
+                timing.wait_step ? timing.wait_step(deadline, default_wait) : default_wait(deadline);
+            if (wake == ObservationIngress::Wake::poll) {
+                collector.Drain();
+                continue;
+            }
             const auto observed = timing.now_ms();
-            if (stopping && observed < boundary) return {};
-
+            if (wake == ObservationIngress::Wake::stop) {
+                return observed >= boundary ? RotateAt(boundary, observed) : Status{};
+            }
             // Elapsed time wakes the timer even when the wall clock moves back.
             // Sample the next UTC boundary before snapshotting the old window.
-            // If the steady timer fired slightly before wall time crossed `boundary`,
-            // advance past `boundary` to avoid scheduling an immediate micro-window.
-            auto next = NextMinuteMs(observed);
-            if (next == boundary) next = boundary + kMinuteMs;
-            const auto wait_ms = std::min(next - observed, kMinuteMs + kMaxEarlySlewMs);
-            due = steady_clock::now() + milliseconds(wait_ms);
-            if (observed - boundary >= kMinuteMs) {
-                ingress.Drain(phase, windows);
-                windows.Discard();
-                if (phase != ObservationIngress::Phase::warming) {
-                    phase = ObservationIngress::Phase::recovering;
-                }
-            } else {
-                ingress.Drain(phase, windows);
-                const bool was_recording = (phase == ObservationIngress::Phase::recording);
-                phase = ObservationIngress::Phase::recording;
-                auto status =
-                    EnqueueWindow(*sender, ingress.Rotate(boundary, windows, was_recording));
-                if (!status.ok()) return status;
-            }
-            if (stopping) return {};
-            boundary = next;
+            const auto next = NextBoundaryAfter(boundary, observed);
+            deadline = steady_clock::now() + milliseconds(next.wait_ms);
+            auto status = RotateAt(boundary, observed);
+            if (!status.ok()) return status;
+            boundary = next.boundary_ms;
         }
     }
 
     void Start(WorkerTiming timing) {
-        const auto now = timing.now_ms();
-        const auto boundary = NextMinuteMs(now);
+        const int64_t now = timing.now_ms();
+        const int64_t boundary = NextMinuteMs(now);
         const auto due = steady_clock::now() + milliseconds(boundary - now);
         sender_thread = std::thread([this] {
             try {
@@ -213,23 +184,21 @@ struct Reporter::Impl {
             }
             if (!sender_status.ok()) Stop();
             {
-                std::lock_guard lock(state_mu);
+                std::lock_guard lock(close_done_mu);
                 sender_done = true;
             }
-            state_changed.notify_all();
+            close_done_cv.notify_all();
         });
         try {
             rotation_thread = std::thread([this, timing = std::move(timing), boundary, due] {
                 try {
                     if (worker_thread_init) worker_thread_init(WorkerRole::kCollector);
-                    rotation_status = Rotate(timing, boundary, due);
+                    rotation_status = RunCollector(timing, boundary, due);
                 } catch (const std::exception& e) {
                     rotation_status = {StatusCode::kInternal, e.what()};
                 }
                 Stop();
-                ingress.Drain(phase, windows);
-                phase = ObservationIngress::Phase::stopped;
-                windows.Discard();
+                collector.DiscardAndStop();
                 sender->CloseQueue();
             });
         } catch (...) {
@@ -245,10 +214,10 @@ struct Reporter::Impl {
         const auto deadline = DeadlineAfter(std::max(timeout, milliseconds::zero()));
         Stop();
         {
-            std::unique_lock lock(state_mu);
+            std::unique_lock lock(close_done_mu);
             if (timeout.count() < 0) {
-                state_changed.wait(lock, [&] { return sender_done; });
-            } else if (!state_changed.wait_until(lock, deadline, [&] { return sender_done; })) {
+                close_done_cv.wait(lock, [&] { return sender_done; });
+            } else if (!close_done_cv.wait_until(lock, deadline, [&] { return sender_done; })) {
                 lock.unlock();
                 close_status = {StatusCode::kTimeout, "reporter close timed out"};
                 sender->Abort();
@@ -328,11 +297,7 @@ void Reporter::Report(int64_t interval_us, std::string_view metric_name, const T
     }
 }
 
-ReporterStats Reporter::Stats() const {
-    auto snapshot = impl_->stats.Snapshot();
-    impl_->ingress.SnapshotIngressStats(snapshot);
-    return snapshot;
-}
+ReporterStats Reporter::Stats() const { return impl_->ingress.SnapshotStats(); }
 
 Status Reporter::Close(milliseconds timeout) { return impl_->Close(timeout); }
 

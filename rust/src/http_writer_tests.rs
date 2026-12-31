@@ -172,7 +172,7 @@ async fn request_timeout_releases_stalled_connection() {
 #[tokio::test]
 async fn cancellation_while_draining_a_small_200_body_keeps_the_acknowledgement() {
     use crate::sender::Sender;
-    use crate::window::StatsCounters;
+    use crate::stats::StatsCounters;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut cfg = config();
     cfg.http.endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -192,7 +192,7 @@ async fn cancellation_while_draining_a_small_200_body_keeps_the_acknowledgement(
         sender.abort();
     };
     let (_, ()) = tokio::join!(sender.run(writer), stall);
-    let s = stats.snapshot();
+    let s = stats.snapshot_shared();
     assert_eq!(
         (s.insert_successes, s.pending_rows, s.insert_failures),
         (1, 0, 0)

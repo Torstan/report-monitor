@@ -1,9 +1,12 @@
 #pragma once
 
+#include "accumulator.h"
 #include "report_api/status.h"
-#include "window_manager.h"
+#include "stats_counters.h"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -121,10 +124,18 @@ private:
 };
 
 // Unified lock-free SPSC ingress and series registry shared by ThreadRecorder::Record
-// and the legacy Reporter::Report API.
+// and the legacy Reporter::Report API. Holds multi-thread shared state only; single-consumer
+// collector state lives in Collector.
 class ObservationIngress {
 public:
-    enum class Phase { warming, recording, recovering, stopped };
+    enum class Wake { poll, deadline, stop };
+
+    struct RegistrySlot {
+        SeriesKey key;
+        uint32_t generation = 0;
+        bool pinned = false;
+        bool allocated = false;
+    };
 
     ObservationIngress(size_t max_active_series, size_t ring_capacity, StatsCounters& stats,
                        bool lock_ring_memory = false);
@@ -132,6 +143,9 @@ public:
 
     ObservationIngress(const ObservationIngress&) = delete;
     ObservationIngress& operator=(const ObservationIngress&) = delete;
+
+    size_t max_active_series() const noexcept { return max_active_series_; }
+    StatsCounters& stats() noexcept { return stats_; }
 
     // Cold-path registration for pre-registered SeriesHandle callers.
     Status RegisterSeries(std::string_view metric_name, const Tags& tags, SeriesHandle* out);
@@ -142,37 +156,40 @@ public:
     // Legacy Report() entry point: reuses per-thread SPSC ring via a thread-local key cache.
     bool Push(int64_t value, std::string_view metric_name, const Tags& tags);
 
-    void MarkClosed() noexcept { closed_->store(true, std::memory_order_release); }
-    bool IsClosed() const noexcept { return closed_->load(std::memory_order_acquire); }
+    // Marks the ingress closed under stop_mu_ and wakes any collector blocked in WaitStep().
+    void Stop() noexcept;
 
-    // Collector-only methods (single consumer thread).
-    void Drain(Phase phase, WindowManager& windows);
-    std::vector<MetricRow> Rotate(int64_t boundary_ms_utc, WindowManager& windows,
-                                  bool reclaim_dynamic);
+    // Waits until stop, deadline, or one poll_interval elapses.
+    Wake WaitStep(std::chrono::steady_clock::time_point deadline,
+                  std::chrono::microseconds poll_interval);
 
-    // Cold-path stats overlay (aggregates per-ring local drop/invalid counters).
-    void SnapshotIngressStats(ReporterStats& out) const;
+    // Narrow collector-facing contracts (invoked by the single collector thread).
+    void TakePendingRings(std::vector<std::shared_ptr<SpscRing>>& out);
+    void RetireDrainedRing(const std::shared_ptr<SpscRing>& ring);
+    template <typename Fn>
+    bool SyncRegistryIfChanged(uint64_t& collector_version, Fn&& fn) {
+        const uint64_t version = registry_version_.load(std::memory_order_acquire);
+        if (version == collector_version) return false;
+        std::lock_guard lock(registry_mu_);
+        fn(registry_, pinned_count_);
+        collector_version = registry_version_.load(std::memory_order_relaxed);
+        return true;
+    }
+    bool ReclaimDynamicIds(const std::vector<uint32_t>& ids);
+
+    // Returns a complete ReporterStats snapshot (shared counters plus active/retired ring totals).
+    ReporterStats SnapshotStats() const;
 
 private:
-    struct SlotMeta {
-        SeriesKey key;
-        uint32_t generation = 0;
-        bool pinned = false;
-        bool allocated = false;
-    };
-
     struct ResolvedId {
         uint32_t id = SeriesHandle::kInvalidId;
         uint32_t generation = 0;
     };
 
+    bool IsClosed() const noexcept { return closed_->load(std::memory_order_acquire); }
     // Must hold registry_mu_. Strong exception guarantee on std::bad_alloc.
     ResolvedId AllocateSlotLocked(SeriesKey&& key, bool pin);
     ResolvedId ResolveOrRegisterDynamic(std::string_view metric_name, const Tags& tags);
-    void ReclaimInactiveDynamic(const std::vector<uint32_t>& active_in_closed_window,
-                                WindowManager& windows);
-    void SyncPendingRings();
-    void SyncCollectorMeta(WindowManager& windows);
 
     const uint64_t instance_id_;
     const size_t max_active_series_;
@@ -184,7 +201,7 @@ private:
 
     // Cold-path series registry (protected by registry_mu_).
     std::mutex registry_mu_;
-    std::vector<SlotMeta> registry_;
+    std::vector<RegistrySlot> registry_;
     std::vector<uint32_t> free_ids_;
     size_t pinned_count_ = 0;
     std::unordered_map<SeriesKey, uint32_t, SeriesKeyHash> key_to_id_;
@@ -192,14 +209,6 @@ private:
     std::atomic<uint64_t> registry_version_{0};
     // Bumped only when dynamic IDs are reclaimed; invalidates thread-local legacy key caches.
     std::atomic<uint64_t> reclaim_epoch_{1};
-
-    // Collector-only mirror of registry_ (zero locks in steady state).
-    uint64_t collector_version_ = 0;
-    size_t collector_pinned_count_ = 0;
-    std::vector<SeriesKey> collector_keys_;
-    std::vector<uint32_t> collector_generations_;
-    std::vector<uint8_t> collector_flags_;          // bit 0 = allocated, bit 1 = pinned, bit 2 = inactive_once, bit 3 = active
-    std::vector<uint32_t> collector_active_ids_;    // reusable scratch buffer swapped with WindowManager
 
     // Ring ownership list (protected by rings_mu_ on attach, retirement cleanup and Stats()).
     mutable std::mutex rings_mu_;
@@ -209,8 +218,9 @@ private:
     uint64_t retired_dropped_full_ = 0;
     uint64_t retired_invalid_ = 0;
 
-    // Collector-only active ring list (zero locks in steady state).
-    std::vector<std::shared_ptr<SpscRing>> collector_rings_;
+    // Collector wake/stop synchronization (isolated from Reporter close-completion waiting).
+    std::mutex stop_mu_;
+    std::condition_variable stop_cv_;
 };
 
 }  // namespace report_api::detail

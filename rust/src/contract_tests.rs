@@ -149,19 +149,17 @@ fn percentile_rows_match_the_expected_hdr_buckets() {
 
 #[test]
 fn window_limits_sorting_exact_totals_and_partial_loss() {
-    use crate::ingress::{CollectorState, ObservationIngress, Phase};
-    use crate::window::{StatsCounters, WindowManager};
+    use crate::collector::Collector;
+    use crate::ingress::ObservationIngress;
+    use crate::stats::StatsCounters;
     use std::sync::Arc;
 
     let stats = Arc::new(StatsCounters::default());
-    let mut windows = WindowManager::new(3, stats.clone());
-    let ingress = ObservationIngress::new(3, 128, stats);
-    let mut collector = CollectorState::new();
+    let ingress = Arc::new(ObservationIngress::new(3, 128, stats));
+    let mut collector = Collector::new(ingress.clone());
     let record =
         |value, name: &str, tag: &str| ingress.report(value, name, ["", "", "", "", tag].into());
-    assert!(collector
-        .rotate(&ingress, 60000, &mut windows, false)
-        .is_empty());
+    assert!(collector.rotate_window(60000).is_empty());
     record(8, "z", "a");
     let mut tag = String::from("z");
     record(9, "a", &tag);
@@ -171,7 +169,7 @@ fn window_limits_sorting_exact_totals_and_partial_loss() {
     record(45, "excluded", "");
     record(i64::MAX, "a", &tag);
     record(10, "a", &tag);
-    collector.drain(&ingress, Phase::Recording, &mut windows);
+    collector.drain();
     let state = ingress.snapshot_stats();
     assert_eq!(
         (
@@ -182,7 +180,7 @@ fn window_limits_sorting_exact_totals_and_partial_loss() {
         (3, 5, 2)
     );
     assert_eq!((state.histogram_overflows, state.sum_overflows), (1, 1));
-    let rows = collector.rotate(&ingress, 120000, &mut windows, true);
+    let rows = collector.rotate_window(120000);
     assert_eq!(
         rows.iter()
             .map(|r| (r.key.metric_name.as_str(), r.key.tags[4].as_str()))
@@ -203,8 +201,8 @@ fn window_limits_sorting_exact_totals_and_partial_loss() {
         (3, i64::MAX, 0, i64::MAX, 10, 1, 60000)
     );
     record(42, "excluded", "");
-    collector.drain(&ingress, Phase::Recording, &mut windows);
-    windows.discard();
+    collector.drain();
+    collector.discard_window();
     let state = ingress.snapshot_stats();
     assert_eq!(
         (

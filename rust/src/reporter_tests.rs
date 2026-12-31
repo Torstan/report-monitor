@@ -4,17 +4,16 @@ use crate::sender::tests::batch;
 use crate::sender::{Abort, Batch, WriteError};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-fn collector_with_ring(ring_capacity: usize) -> Collector {
+fn collector_with_ring(ring_capacity: usize) -> RotationWorker {
     let stats = Arc::new(StatsCounters::default());
-    Collector::new(
+    RotationWorker::new(
         Arc::new(ObservationIngress::new(2000, ring_capacity, stats.clone())),
-        Arc::new(Sender::new(10, stats.clone())),
-        WindowManager::new(2000, stats),
+        Arc::new(Sender::new(10, stats)),
         DEFAULT_COLLECTOR_POLL_INTERVAL,
     )
 }
 
-fn collector() -> Collector {
+fn collector() -> RotationWorker {
     collector_with_ring(DEFAULT_SPSC_RING_CAPACITY)
 }
 
@@ -65,7 +64,7 @@ fn blocked_collector_accounts_for_all_32_producers_at_capacity() {
     assert_eq!(before.accepted_observations, 0);
     assert!(before.dropped_queue_full_observations > 0);
     c.drain();
-    let rows = c.state.rotate(&c.ingress, 120000, &mut c.windows, true);
+    let rows = c.collector.rotate_window(120000);
     let s = c.ingress.snapshot_stats();
     assert_eq!(
         s.accepted_observations + s.dropped_queue_full_observations,
@@ -106,13 +105,9 @@ fn first_close_budget_interrupts_delivery_and_joins_once() {
     let cfg = config().normalize().unwrap();
     let reporter =
         Reporter::start_workers(&cfg, move || Ok(writer), thread::Builder::new()).unwrap();
-    {
-        let shutdown = reporter.shutdown.lock().unwrap();
-        let sender = &shutdown.workers.as_ref().unwrap().sender;
-        sender.enqueue(batch("in flight", 2));
-        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
-        sender.enqueue(batch("queued", 1));
-    }
+    reporter.enqueue_for_test(batch("in flight", 2));
+    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    reporter.enqueue_for_test(batch("queued", 1));
     let start = Instant::now();
     reporter.report(1, "while writer blocked", []);
     let err = thread::scope(|scope| {
@@ -204,52 +199,26 @@ fn elapsed_deadline_fires_even_when_the_wall_clock_moves_back() {
 
 #[test]
 fn early_deadline_before_boundary_does_not_flush_a_micro_window() {
-    use std::sync::atomic::AtomicI64;
-
     let mut c = collector();
     let ingress = c.ingress.clone();
     // Open window [60_000, 120_000) and record one sample in it.
+    let (next_boundary, wait_ms) = next_boundary_after(60_000, 60_000);
+    assert_eq!((next_boundary, wait_ms), (120_000, 60_000));
     c.rotate_at(60_000, 60_000);
     ingress.report(7, "win1", Tags::default());
     c.drain();
 
-    // Deadline fires 1 ms before the nominal 120_000 wall-clock boundary, then wall clock
-    // immediately crosses to 120_005. Must flush win1 once and wait ~60 s for 180_000,
-    // NOT reschedule 120_000 1 ms later and flush a bogus micro-window.
-    let calls = Arc::new(AtomicUsize::new(0));
-    let wall_ms = Arc::new(AtomicI64::new(119_999));
-    let calls_c = calls.clone();
-    let wall_c = wall_ms.clone();
-    let worker = thread::spawn(move || {
-        c.run(
-            120_000,
-            Instant::now() + Duration::from_millis(5),
-            move || {
-                let n = calls_c.fetch_add(1, Ordering::Relaxed);
-                if n == 0 {
-                    119_999
-                } else {
-                    wall_c.load(Ordering::Relaxed)
-                }
-            },
-        );
-    });
-
-    let limit = Instant::now() + Duration::from_secs(2);
-    while ingress.snapshot_stats().pending_batches < 1 && Instant::now() < limit {
-        thread::sleep(Duration::from_millis(1));
-    }
+    // Deadline fires 1 ms before nominal 120_000 boundary: must flush win1 once and schedule
+    // next boundary at 180_000 (~60 s away), NOT reschedule 120_000 1 ms away.
+    let (next_boundary, wait_ms) = next_boundary_after(next_boundary, 119_999);
+    assert_eq!((next_boundary, wait_ms), (180_000, 60_001));
+    c.rotate_at(120_000, 119_999);
     assert_eq!(ingress.snapshot_stats().pending_batches, 1);
 
-    // Advance wall clock past 120_000 and report into the new [120_000, 180_000) window.
-    wall_ms.store(120_005, Ordering::Relaxed);
+    // Report into the new [120_000, 180_000) window and stop at 120_005: must NOT flush win2.
     ingress.report(11, "win2", Tags::default());
-    thread::sleep(Duration::from_millis(30));
-
-    // Must still have only 1 completed batch (win1); win2 must remain in the open window.
-    assert_eq!(ingress.snapshot_stats().pending_batches, 1);
-    ingress.stop();
-    worker.join().unwrap();
+    c.drain();
+    c.finish(next_boundary, 120_005);
     let s = ingress.snapshot_stats();
     assert_eq!(s.pending_batches, 1);
     assert_eq!(s.dropped_partial_window_observations, 1);
@@ -265,15 +234,7 @@ fn close_cancels_a_real_in_flight_http_request() {
     cfg.http.endpoint = format!("http://{}", listener.local_addr().unwrap());
     cfg.http.request_timeout = Duration::from_secs(30);
     let reporter = Reporter::new(cfg).unwrap();
-    reporter
-        .shutdown
-        .lock()
-        .unwrap()
-        .workers
-        .as_ref()
-        .unwrap()
-        .sender
-        .enqueue(batch("in-flight", 1));
+    reporter.enqueue_for_test(batch("in-flight", 1));
     let (socket, _) = listener.accept().unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(2)))

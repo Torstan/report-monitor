@@ -1,5 +1,5 @@
 use crate::accumulator::MetricRow;
-use crate::window::StatsCounters;
+use crate::stats::StatsCounters;
 use rand::Rng;
 use serde::Serialize;
 use std::collections::VecDeque;

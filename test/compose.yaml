@@ -2,67 +2,31 @@ name: report-api-demo
 
 services:
   clickhouse:
-    image: clickhouse:26.7.5.10
-    environment:
-      CLICKHOUSE_DB: metrics
-      CLICKHOUSE_USER: reporter
-      CLICKHOUSE_PASSWORD: reporter_demo
-      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    extends:
+      file: ../compose.base.yaml
+      service: clickhouse
     ports:
       - "127.0.0.1:19100:9000"
-    volumes:
-      - clickhouse-data:/var/lib/clickhouse
-      - ../init.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
-      - ../grafana/clickhouse-reader.sql:/docker-entrypoint-initdb.d/02-grafana-reader.sql:ro
-    healthcheck:
-      test: ["CMD-SHELL", "clickhouse-client --user reporter --password reporter_demo --query 'SELECT 1' >/dev/null"]
-      interval: 2s
-      timeout: 3s
-      retries: 30
-      start_period: 5s
 
   http-server:
-    build: ../http-server
-    environment:
-      HTTP_AUTH_TOKEN: ${HTTP_AUTH_TOKEN:-}
-      CLICKHOUSE_READ_USER: ${CLICKHOUSE_READ_USER:-}
-      CLICKHOUSE_READ_PASSWORD: ${CLICKHOUSE_READ_PASSWORD:-}
-      CLICKHOUSE_ADDR: clickhouse:9000
-      CLICKHOUSE_USER: reporter
-      CLICKHOUSE_PASSWORD: reporter_demo
+    extends:
+      file: ../compose.base.yaml
+      service: http-server
     ports:
       - "127.0.0.1:18180:8080"
     depends_on:
       clickhouse:
         condition: service_healthy
-    healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/readyz"]
-      interval: 2s
-      timeout: 3s
-      retries: 30
 
   grafana:
-    image: grafana/grafana:13.2.0
-    environment:
-      GF_SECURITY_ADMIN_USER: admin
-      GF_SECURITY_ADMIN_PASSWORD: admin
-      GF_USERS_ALLOW_SIGN_UP: "false"
-      GF_PLUGINS_PREINSTALL_SYNC: grafana-clickhouse-datasource@4.20.0
+    extends:
+      file: ../compose.base.yaml
+      service: grafana
     ports:
       - "127.0.0.1:3001:3000"
-    volumes:
-      - grafana-data:/var/lib/grafana
-      - ../grafana/provisioning:/etc/grafana/provisioning:ro
-      - ../grafana/dashboards:/var/lib/grafana/dashboards:ro
     depends_on:
       clickhouse:
         condition: service_healthy
-    healthcheck:
-      test: ["CMD-SHELL", "wget -q -O - http://localhost:3000/api/health >/dev/null"]
-      interval: 5s
-      timeout: 3s
-      retries: 30
-      start_period: 20s
 
 volumes:
   clickhouse-data:

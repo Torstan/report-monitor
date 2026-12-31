@@ -15,12 +15,6 @@ namespace {
 
 std::atomic<uint64_t> g_next_ingress_id{1};
 
-constexpr uint8_t kFlagAllocated = 1;
-constexpr uint8_t kFlagPinned = 2;
-constexpr uint8_t kFlagInactiveOnce = 4;
-constexpr uint8_t kFlagActive = 8;
-constexpr uint8_t kFlagStateMask = kFlagAllocated | kFlagPinned;
-
 size_t SystemPageSize() noexcept {
     const long ps = ::sysconf(_SC_PAGESIZE);
     return ps > 0 ? static_cast<size_t>(ps) : size_t{4096};
@@ -205,13 +199,36 @@ ObservationIngress::ObservationIngress(size_t max_active_series, size_t ring_cap
       stats_(stats) {
     const size_t initial = std::min<size_t>(max_active_series_, 2048);
     registry_.reserve(initial);
-    collector_keys_.reserve(initial);
-    collector_generations_.reserve(initial);
-    collector_flags_.reserve(initial);
 }
 
 ObservationIngress::~ObservationIngress() {
-    MarkClosed();
+    Stop();
+}
+
+void ObservationIngress::Stop() noexcept {
+    {
+        std::lock_guard lock(stop_mu_);
+        closed_->store(true, std::memory_order_release);
+    }
+    stop_cv_.notify_all();
+}
+
+ObservationIngress::Wake ObservationIngress::WaitStep(
+    std::chrono::steady_clock::time_point deadline, std::chrono::microseconds poll_interval) {
+    if (closed_->load(std::memory_order_acquire)) return Wake::stop;
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return Wake::deadline;
+    const auto remaining =
+        std::chrono::duration_cast<std::chrono::microseconds>(deadline - now);
+    const auto step = std::min(poll_interval, std::max(std::chrono::microseconds{1}, remaining));
+    {
+        std::unique_lock lock(stop_mu_);
+        if (closed_->load(std::memory_order_acquire)) return Wake::stop;
+        stop_cv_.wait_for(lock, step, [&] { return closed_->load(std::memory_order_acquire); });
+    }
+    if (closed_->load(std::memory_order_acquire)) return Wake::stop;
+    if (std::chrono::steady_clock::now() >= deadline) return Wake::deadline;
+    return Wake::poll;
 }
 
 ObservationIngress::ResolvedId ObservationIngress::AllocateSlotLocked(SeriesKey&& key, bool pin) {
@@ -366,178 +383,50 @@ bool ObservationIngress::Push(int64_t value, std::string_view metric_name, const
     return binding->ring.ptr->TryPush(hit.id, value, hit.generation);
 }
 
-void ObservationIngress::SyncPendingRings() {
+void ObservationIngress::TakePendingRings(std::vector<std::shared_ptr<SpscRing>>& out) {
     if (!has_pending_rings_.load(std::memory_order_acquire)) return;
     std::lock_guard lock(rings_mu_);
+    out.reserve(out.size() + pending_rings_.size());
     for (auto& ring : pending_rings_) {
-        collector_rings_.push_back(std::move(ring));
+        out.push_back(std::move(ring));
     }
     pending_rings_.clear();
     has_pending_rings_.store(false, std::memory_order_relaxed);
 }
 
-void ObservationIngress::SyncCollectorMeta(WindowManager& windows) {
-    const uint64_t version = registry_version_.load(std::memory_order_acquire);
-    if (version == collector_version_) return;
-    std::lock_guard lock(registry_mu_);
-    const size_t n = registry_.size();
-    collector_keys_.resize(n);
-    collector_generations_.resize(n);
-    collector_flags_.resize(n);
-    for (size_t i = 0; i < n; ++i) {
-        const auto& s = registry_[i];
-        const uint8_t state_flags =
-            static_cast<uint8_t>((s.allocated ? kFlagAllocated : 0) | (s.pinned ? kFlagPinned : 0));
-        const uint8_t old_state = collector_flags_[i] & kFlagStateMask;
-        if (collector_generations_[i] != s.generation || old_state != state_flags) {
-            if (s.allocated) {
-                collector_keys_[i] = s.key;
-            } else {
-                collector_keys_[i] = {};
-            }
-            if (s.pinned && !(old_state & kFlagPinned)) {
-                windows.MarkPinned(static_cast<uint32_t>(i));
-            }
-            collector_generations_[i] = s.generation;
-            collector_flags_[i] = state_flags;
-        }
-    }
-    collector_pinned_count_ = pinned_count_;
-    collector_version_ = registry_version_.load(std::memory_order_relaxed);
+void ObservationIngress::RetireDrainedRing(const std::shared_ptr<SpscRing>& ring) {
+    // Producer has released its reference and will never write counters again.
+    const uint64_t dropped = ring->DroppedFull();
+    const uint64_t invalid = ring->Invalid();
+    std::lock_guard lock(rings_mu_);
+    retired_dropped_full_ += dropped;
+    retired_invalid_ += invalid;
+    all_rings_.erase(std::remove(all_rings_.begin(), all_rings_.end(), ring), all_rings_.end());
 }
 
-void ObservationIngress::ReclaimInactiveDynamic(
-    const std::vector<uint32_t>& active_in_closed_window, WindowManager& windows) {
-    // Fast check: skip scanning or locking if no dynamic slots exist.
-    bool has_dynamic = false;
-    for (uint8_t f : collector_flags_) {
-        if ((f & kFlagAllocated) && !(f & kFlagPinned)) {
-            has_dynamic = true;
-            break;
-        }
-    }
-    if (!has_dynamic) return;
-
-    for (uint32_t id : active_in_closed_window) {
-        if (id < collector_flags_.size()) {
-            collector_flags_[id] =
-                static_cast<uint8_t>((collector_flags_[id] & ~kFlagInactiveOnce) | kFlagActive);
-        }
-    }
-
-    // Two-rotation grace period: mark inactive dynamic slots once on their first
-    // inactive recording rotation, and reclaim only after a second consecutive
-    // inactive recording rotation. This prevents reclaiming warm-up keys or keys
-    // registered concurrently between Drain() and Rotate().
-    std::vector<uint32_t> to_reclaim;
-    for (size_t i = 0; i < collector_flags_.size(); ++i) {
-        const bool was_active = (collector_flags_[i] & kFlagActive) != 0;
-        collector_flags_[i] &= static_cast<uint8_t>(~kFlagActive);
-        if ((collector_flags_[i] & kFlagAllocated) && !(collector_flags_[i] & kFlagPinned) &&
-            !was_active) {
-            if (collector_flags_[i] & kFlagInactiveOnce) {
-                to_reclaim.push_back(static_cast<uint32_t>(i));
-            } else {
-                collector_flags_[i] |= kFlagInactiveOnce;
-            }
-        }
-    }
-    if (to_reclaim.empty()) return;
-
+bool ObservationIngress::ReclaimDynamicIds(const std::vector<uint32_t>& ids) {
     bool reclaimed = false;
-    {
-        std::lock_guard lock(registry_mu_);
-        for (uint32_t i : to_reclaim) {
-            if (i >= registry_.size()) continue;
-            auto& slot = registry_[i];
-            if (slot.allocated && !slot.pinned) {
-                key_to_id_.erase(slot.key);
-                slot.key = {};
-                slot.allocated = false;
-                free_ids_.push_back(i);
-                reclaimed = true;
-            }
-        }
-        if (reclaimed) {
-            registry_version_.fetch_add(1, std::memory_order_release);
-            reclaim_epoch_.fetch_add(1, std::memory_order_release);
+    std::lock_guard lock(registry_mu_);
+    for (uint32_t i : ids) {
+        if (i >= registry_.size()) continue;
+        auto& slot = registry_[i];
+        if (slot.allocated && !slot.pinned) {
+            key_to_id_.erase(slot.key);
+            slot.key = {};
+            slot.allocated = false;
+            free_ids_.push_back(i);
+            reclaimed = true;
         }
     }
-    if (reclaimed) SyncCollectorMeta(windows);
+    if (reclaimed) {
+        registry_version_.fetch_add(1, std::memory_order_release);
+        reclaim_epoch_.fetch_add(1, std::memory_order_release);
+    }
+    return reclaimed;
 }
 
-void ObservationIngress::Drain(Phase phase, WindowManager& windows) {
-    SyncPendingRings();
-    SyncCollectorMeta(windows);
-
-    uint64_t recovering_dropped = 0;
-    for (size_t i = 0; i < collector_rings_.size();) {
-        auto& ring = collector_rings_[i];
-        switch (phase) {
-            case Phase::recording:
-                ring->Drain([&](const Sample& s) {
-                    const auto matches = [&]() -> bool {
-                        if (s.series_id >= collector_flags_.size()) return false;
-                        const uint8_t f = collector_flags_[s.series_id];
-                        if (s.generation == 0) return (f & kFlagPinned) != 0;
-                        return (f & kFlagAllocated) != 0 &&
-                               collector_generations_[s.series_id] == s.generation;
-                    };
-                    if (!matches()) {
-                        SyncCollectorMeta(windows);
-                    }
-                    if (matches()) {
-                        const bool is_pinned = (collector_flags_[s.series_id] & kFlagPinned) != 0;
-                        windows.Record(s.series_id, s.value, is_pinned, collector_pinned_count_);
-                    } else if (s.generation != 0) {
-                        stats_.dropped_observations.fetch_add(1, std::memory_order_relaxed);
-                    }
-                });
-                break;
-            case Phase::recovering:
-                recovering_dropped += ring->Drain([](const Sample&) {});
-                break;
-            case Phase::warming:
-            case Phase::stopped:
-                ring->Drain([](const Sample&) {});
-                break;
-        }
-
-        if (ring->Retired() && ring->Empty()) {
-            // Producer has released its reference and will never write counters again.
-            const uint64_t dropped = ring->DroppedFull();
-            const uint64_t invalid = ring->Invalid();
-            {
-                std::lock_guard lock(rings_mu_);
-                retired_dropped_full_ += dropped;
-                retired_invalid_ += invalid;
-                all_rings_.erase(std::remove(all_rings_.begin(), all_rings_.end(), ring),
-                                 all_rings_.end());
-            }
-            collector_rings_[i] = std::move(collector_rings_.back());
-            collector_rings_.pop_back();
-        } else {
-            ++i;
-        }
-    }
-
-    if (recovering_dropped > 0) {
-        stats_.dropped_partial_window_observations.fetch_add(recovering_dropped,
-                                                             std::memory_order_relaxed);
-    }
-}
-
-std::vector<MetricRow> ObservationIngress::Rotate(int64_t boundary_ms_utc, WindowManager& windows,
-                                                  bool reclaim_dynamic) {
-    SyncCollectorMeta(windows);
-    auto rows = windows.Rotate(boundary_ms_utc, collector_keys_, collector_active_ids_);
-    if (reclaim_dynamic) {
-        ReclaimInactiveDynamic(collector_active_ids_, windows);
-    }
-    return rows;
-}
-
-void ObservationIngress::SnapshotIngressStats(ReporterStats& out) const {
+ReporterStats ObservationIngress::SnapshotStats() const {
+    auto out = stats_.SnapshotShared();
     std::lock_guard lock(rings_mu_);
     uint64_t dropped_full = retired_dropped_full_;
     uint64_t invalid = retired_invalid_;
@@ -547,6 +436,7 @@ void ObservationIngress::SnapshotIngressStats(ReporterStats& out) const {
     }
     out.dropped_queue_full_observations += dropped_full;
     out.invalid_intervals += invalid;
+    return out;
 }
 
 }  // namespace report_api::detail

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "observation_ingress.h"
 #include "report_api/reporter.h"
 #include "sender.h"
 
@@ -9,10 +10,14 @@ Status NormalizeConfig(Config& config);
 struct RuntimeMetadata { std::string host, env; };
 RuntimeMetadata ReadRuntimeMetadata(int (*hostname)(char*, size_t));
 
-using WaitForStop = std::function<bool(std::chrono::milliseconds)>;
+using DefaultWaitStep =
+    std::function<ObservationIngress::Wake(std::chrono::steady_clock::time_point)>;
+using WaitStepOverride = std::function<ObservationIngress::Wake(
+    std::chrono::steady_clock::time_point, const DefaultWaitStep&)>;
+
 struct WorkerTiming {
     std::function<int64_t()> now_ms;
-    std::function<bool(std::chrono::milliseconds, const WaitForStop&)> rotation_wait;
+    WaitStepOverride wait_step;
     RetryDelay retry_delay;
 };
 

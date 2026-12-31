@@ -23,12 +23,13 @@
 //! ```
 
 mod accumulator;
+mod collector;
 mod http_writer;
 mod ingress;
 mod reporter;
 mod sender;
+mod stats;
 mod types;
-mod window;
 
 pub use reporter::{Reporter, ThreadRecorder};
 pub use types::{
@@ -36,5 +37,7 @@ pub use types::{
     WorkerThreadInit,
 };
 
+#[cfg(test)]
+mod collector_tests;
 #[cfg(test)]
 mod contract_tests;

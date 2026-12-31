@@ -71,7 +71,7 @@ async fn retries_same_batch_seven_times_then_continues() {
     expected.extend(["rejected", "healthy"]);
     assert_eq!(*ids.lock().unwrap(), expected);
     assert!(dropped.load(Acquire));
-    let s = stats.snapshot();
+    let s = stats.snapshot_shared();
     assert_eq!(
         (s.insert_attempts, s.insert_failures, s.insert_successes),
         (9, 8, 1)
@@ -104,7 +104,7 @@ async fn eviction_spares_blocked_in_flight_and_keeps_newest() {
             for i in 0..=limit {
                 sender.enqueue(batch(&i.to_string(), 1));
             }
-            let s = stats.snapshot();
+            let s = stats.snapshot_shared();
             assert_eq!(
                 (s.pending_batches, s.pending_rows),
                 (limit as i64 + 1, limit as i64 + 2)
@@ -150,8 +150,8 @@ async fn abort_preserves_pending_work_and_last_failure() {
             "write cancelled"
         };
         assert!(err.contains(detail), "{err}");
-        assert_eq!(stats.snapshot().last_insert_error, detail);
-        let s = stats.snapshot();
+        assert_eq!(stats.snapshot_shared().last_insert_error, detail);
+        let s = stats.snapshot_shared();
         assert_eq!(
             (s.pending_batches, s.pending_rows, s.dropped_batches),
             (2, 3, 1)

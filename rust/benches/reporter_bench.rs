@@ -6,17 +6,23 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-// Cargo benchmark targets are separate crates. Compile the private window implementation
-// here to time its rotation directly without exposing a synthetic clock or a public flush.
+// Cargo benchmark targets are separate crates. Compile the private collector implementation
+// here to time its recording and rotation directly without exposing a synthetic clock or flush.
 #[allow(dead_code)]
 #[path = "../src/accumulator.rs"]
 mod accumulator;
 #[allow(dead_code)]
+#[path = "../src/collector.rs"]
+mod collector;
+#[allow(dead_code)]
+#[path = "../src/ingress.rs"]
+mod ingress;
+#[allow(dead_code)]
+#[path = "../src/stats.rs"]
+mod stats;
+#[allow(dead_code)]
 #[path = "../src/types.rs"]
 mod types;
-#[allow(dead_code)]
-#[path = "../src/window.rs"]
-mod window;
 
 const SERIES: usize = 2000;
 const CALLS: u64 = 500_000;
@@ -119,34 +125,38 @@ fn report_workloads(keys: &[String]) {
 }
 
 fn window_workloads(keys: &[String]) {
-    use accumulator::SeriesKey;
-    let stats = Arc::new(window::StatsCounters::default());
-    let mut windows = window::WindowManager::new(SERIES, stats.clone());
-    let series_keys: Vec<_> = keys
+    let stats = Arc::new(stats::StatsCounters::default());
+    let ingress = Arc::new(ingress::ObservationIngress::new(
+        SERIES,
+        types::DEFAULT_SPSC_RING_CAPACITY,
+        stats.clone(),
+    ));
+    let handles: Vec<_> = keys
         .iter()
-        .map(|k| SeriesKey::new(k, ["succ"].into()))
+        .map(|k| ingress.register_series(k, ["succ"].into()).unwrap())
         .collect();
-    windows.rotate(0, &series_keys, None);
-    for i in 0..SERIES {
-        windows.record(i as u32, 10, true, SERIES);
+    let mut coll = collector::Collector::new(ingress);
+    coll.rotate_window(0);
+    for h in &handles {
+        coll.record_direct(h.id, 0, 10);
     }
     let start = Instant::now();
     for i in 0..CALLS {
-        windows.record((i as usize % SERIES) as u32, 10, true, SERIES);
+        coll.record_direct(handles[i as usize % SERIES].id, 0, 10);
     }
-    let accepted = stats.snapshot().accepted_observations - SERIES as u64;
+    let accepted = stats.snapshot_shared().accepted_observations - SERIES as u64;
     assert_eq!(accepted, CALLS);
     measurement("active_series_2000", start.elapsed(), CALLS, accepted, 0);
 
-    windows.rotate(60_000, &series_keys, None);
+    coll.rotate_window(60_000);
     let start = Instant::now();
     let rotations = 12;
     let mut samples = 0;
     for cut in 0..rotations {
-        for i in 0..SERIES {
-            windows.record(i as u32, 10, true, SERIES);
+        for h in &handles {
+            coll.record_direct(h.id, 0, 10);
         }
-        let rows = windows.rotate((cut as i64 + 2) * 60_000, &series_keys, None);
+        let rows = coll.rotate_window((cut as i64 + 2) * 60_000);
         assert_eq!(rows.len(), SERIES);
         samples += rows.iter().map(|r| r.count as u64).sum::<u64>();
     }

@@ -42,22 +42,39 @@ void WaitUntil(Predicate ready) {
 // Drive the rotation clock without changing process time. The reporter's
 // stop wait remains active even when the test has not advanced a boundary.
 struct Clock {
-    std::atomic<int64_t> now{30'000}, waiting_at{-1};
-    std::atomic<bool> tick{false};
-    int64_t observed = 0;  // rotation owner only
+    std::atomic<int64_t> now{30'000}, waiting_at{-1}, pause_at{-1};
+    std::atomic<bool> tick{false}, live_poll{false}, paused{false}, release{false};
+    int64_t observed = 0;  // collector owner only
 
     WorkerTiming Timing() {
         return {[this] { return observed = now.load(); },
-                [this](auto, const auto& stop) {
+                [this](auto deadline, const DefaultWaitStep& default_wait) {
+                    if (pause_at.load() == observed) {
+                        pause_at.store(-1);
+                        paused.store(true);
+                        while (!release.load()) std::this_thread::yield();
+                    }
                     waiting_at.store(observed);
-                    while (!tick.exchange(false)) if (stop(1ms)) return true;
-                    return false;
-                }, {}};
+                    if (live_poll.load()) {
+                        return default_wait(deadline);
+                    }
+                    if (tick.exchange(false)) return ObservationIngress::Wake::deadline;
+                    const auto w = default_wait(std::chrono::steady_clock::now() + 1ms);
+                    if (w == ObservationIngress::Wake::stop) return w;
+                    return ObservationIngress::Wake::poll;
+                },
+                {}};
     }
     void Advance(int64_t value) {
         now.store(value);
         tick.store(true);
         WaitUntil([&] { return waiting_at.load() == value; });
+    }
+    void PauseAt(int64_t value) {
+        pause_at.store(value);
+        now.store(value);
+        tick.store(true);
+        WaitUntil([&] { return paused.load(); });
     }
 };
 
@@ -99,7 +116,7 @@ void RetryAndEviction() {
     CHECK(std::count(writes.begin(), writes.end(), "busy") == 7);
     CHECK(std::count(writes.begin(), writes.end(), "invalid") == 1);
     CHECK((delays == std::vector<std::chrono::milliseconds>{1s, 2s, 4s, 8s, 16s, 30s}));
-    auto s = stats.Snapshot();
+    auto s = stats.SnapshotShared();
     CHECK(s.pending_batches == 0 && s.pending_rows == 0);
     CHECK(s.dropped_batches == 3 && s.dropped_rows == 9);
     CHECK(s.insert_attempts == 9 && s.insert_failures == 8 && s.insert_successes == 1);
@@ -140,16 +157,6 @@ void CloseAtBoundaryAndMissedMinute() {
 
 void QueuedCallsOwnTheirInputs() {
     Clock clock;
-    std::atomic<bool> paused{false}, release{false};
-    auto timing = clock.Timing();
-    const auto wait = timing.rotation_wait;
-    timing.rotation_wait = [&](auto delay, const auto& stop) {
-        if (clock.observed == 60'000) {
-            paused.store(true);
-            while (!release.load()) std::this_thread::yield();
-        }
-        return wait(delay, stop);
-    };
     int closes = 0;
     std::vector<MetricRow> rows;
     auto writer = std::make_unique<Writer>([&](const auto& batch) {
@@ -157,10 +164,8 @@ void QueuedCallsOwnTheirInputs() {
         return WriteOutcome{};
     }, closes);
     std::unique_ptr<Reporter> reporter;
-    CHECK_OK(ReporterFactory::Create(ConfigForTest(), std::move(writer), timing, &reporter));
-    clock.now.store(60'000);
-    clock.tick.store(true);
-    WaitUntil([&] { return paused.load(); });
+    CHECK_OK(ReporterFactory::Create(ConfigForTest(), std::move(writer), clock.Timing(), &reporter));
+    clock.PauseAt(60'000);
     const std::string original(80, 'a');
     std::string metric = original;
     Tags tags{original};
@@ -172,7 +177,7 @@ void QueuedCallsOwnTheirInputs() {
     const auto full = reporter->Stats().dropped_queue_full_observations;
     CHECK(full == load + 2 - kDefaultSpscRingCapacity);
     CHECK(reporter->Stats().accepted_observations == 0);
-    release.store(true);
+    clock.release.store(true);
     clock.now.store(120'000);
     CHECK_OK(reporter->Close());
     CHECK(rows.size() == 2 && rows[0].count == 1 && rows[0].sum == 7);
@@ -253,18 +258,12 @@ void ConcurrentClose() {
 
 void SparseInputWakesCollector() {
     Clock clock;
-    auto timing = clock.Timing();
-    const auto initial_wait = timing.rotation_wait;
-    timing.rotation_wait = [&](auto delay, const auto& stop) {
-        if (clock.observed != 60'000) return initial_wait(delay, stop);
-        clock.waiting_at.store(60'000);
-        return stop(delay);  // Use the production minute-long wait once recording starts.
-    };
     int closes = 0;
     auto writer = std::make_unique<Writer>([](auto&) { return WriteOutcome{}; }, closes);
     std::unique_ptr<Reporter> reporter;
-    CHECK_OK(ReporterFactory::Create(ConfigForTest(), std::move(writer), timing, &reporter));
+    CHECK_OK(ReporterFactory::Create(ConfigForTest(), std::move(writer), clock.Timing(), &reporter));
     clock.Advance(60'000);
+    clock.live_poll.store(true);  // Switch to the production minute-long WaitStep once recording starts.
     for (uint64_t n = 1; n <= 4; ++n) {
         reporter->Report(7, "sparse");
         WaitUntil([&] { return reporter->Stats().accepted_observations == n; });
@@ -285,52 +284,17 @@ void TimerExpiryAfterClockCorrection() {
     clock.Advance(60'000);
     reporter->Report(7, "before-clock-correction");
     // A full relative timer expired. A wall-clock correction put the observed
-    // time just before its nominal boundary. The reporter closes the elapsed window.
+    // time just before its nominal boundary. The reporter closes the elapsed window
+    // and advances the next boundary to 180'000 without scheduling a micro-window.
     clock.Advance(119'999);
     reporter->Report(11, "after-expiry");
-    CHECK_OK(reporter->Close());
-    CHECK(rows.size() == 1 && rows.front().sum == 7 && rows.front().timestamp_ms_utc == 60'000);
-    CHECK(reporter->Stats().dropped_partial_window_observations == 1);
-}
-
-void EarlyTimerExpiryDoesNotScheduleMicroWindow() {
-    Clock clock;
-    auto timing = clock.Timing();
-    const auto base_wait = timing.rotation_wait;
-    std::vector<std::chrono::milliseconds> delays;
-    std::mutex delays_mu;
-    timing.rotation_wait = [&](auto delay, const auto& stop) {
-        {
-            std::lock_guard lock(delays_mu);
-            delays.push_back(delay);
-        }
-        return base_wait(delay, stop);
-    };
-    int closes = 0;
-    std::vector<MetricRow> rows;
-    auto writer = std::make_unique<Writer>([&](const PendingBatch& batch) {
-        rows.insert(rows.end(), batch.rows.begin(), batch.rows.end());
-        return WriteOutcome{};
-    }, closes);
-    std::unique_ptr<Reporter> reporter;
-    CHECK_OK(ReporterFactory::Create(ConfigForTest(), std::move(writer), timing, &reporter));
-    clock.Advance(60'000);
-    reporter->Report(7, "win1");
-    // Simulate a 1 ms early wake (steady_clock vs system_clock drift / truncation).
-    // The reporter must close [60'000, 120'000) and schedule the next boundary at 180'000
-    // (~60 s later), NOT reschedule 120'000 just 1 ms away.
-    clock.Advance(119'999);
-    {
-        std::lock_guard lock(delays_mu);
-        CHECK(!delays.empty());
-        CHECK(delays.back() >= 59s);
-    }
-    reporter->Report(11, "win2");
     clock.Advance(180'000);
     CHECK_OK(reporter->Close());
     CHECK(rows.size() == 2);
-    CHECK(rows[0].key.metric_name == "win1" && rows[0].timestamp_ms_utc == 60'000 && rows[0].sum == 7);
-    CHECK(rows[1].key.metric_name == "win2" && rows[1].timestamp_ms_utc == 120'000 && rows[1].sum == 11);
+    CHECK(rows[0].key.metric_name == "before-clock-correction" && rows[0].sum == 7 &&
+          rows[0].timestamp_ms_utc == 60'000);
+    CHECK(rows[1].key.metric_name == "after-expiry" && rows[1].sum == 11 &&
+          rows[1].timestamp_ms_utc == 120'000);
 }
 
 void SteadyTimerWakesAcrossBackwardStep() {
@@ -416,16 +380,6 @@ void ThreadRecorderAndRetiredRingCounters() {
 
 void ThreadRecorderSaturationAndRetiredDropAccounting() {
     Clock clock;
-    std::atomic<bool> paused{false}, release{false};
-    auto timing = clock.Timing();
-    const auto wait = timing.rotation_wait;
-    timing.rotation_wait = [&](auto delay, const auto& stop) {
-        if (clock.observed == 60'000) {
-            paused.store(true);
-            while (!release.load()) std::this_thread::yield();
-        }
-        return wait(delay, stop);
-    };
     int closes = 0;
     std::vector<MetricRow> rows;
     auto writer = std::make_unique<Writer>([&](const PendingBatch& batch) {
@@ -435,13 +389,11 @@ void ThreadRecorderSaturationAndRetiredDropAccounting() {
     auto config = ConfigForTest();
     config.spsc_ring_capacity = 32;
     std::unique_ptr<Reporter> reporter;
-    CHECK_OK(ReporterFactory::Create(config, std::move(writer), timing, &reporter));
+    CHECK_OK(ReporterFactory::Create(config, std::move(writer), clock.Timing(), &reporter));
     SeriesHandle h{};
     CHECK_OK(reporter->RegisterSeries("burst", {"spsc"}, &h));
 
-    clock.now.store(60'000);
-    clock.tick.store(true);
-    WaitUntil([&] { return paused.load(); });
+    clock.PauseAt(60'000);
 
     std::thread producer([&] {
         std::unique_ptr<ThreadRecorder> rec;
@@ -452,7 +404,7 @@ void ThreadRecorderSaturationAndRetiredDropAccounting() {
 
     // Even before collector unpauses, retired ring's drop counter must be immediately visible.
     CHECK(reporter->Stats().dropped_queue_full_observations == 68);
-    release.store(true);
+    clock.release.store(true);
     clock.now.store(120'000);
     CHECK_OK(reporter->Close(-1ms));
 
@@ -534,7 +486,6 @@ int main() {
     ConcurrentClose();
     SparseInputWakesCollector();
     TimerExpiryAfterClockCorrection();
-    EarlyTimerExpiryDoesNotScheduleMicroWindow();
     SteadyTimerWakesAcrossBackwardStep();
     ThreadRecorderAndRetiredRingCounters();
     ThreadRecorderSaturationAndRetiredDropAccounting();
