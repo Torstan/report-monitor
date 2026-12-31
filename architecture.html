@@ -1,132 +1,1943 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Report API architecture</title>
+<title>Report API 系统架构图</title>
 <style>
-  :root { color-scheme: light dark; --paper: #faf9f5; --ink: #1a282d; --muted: #42585d; --line: #657a7e; --accent: #106257; --tint: #e6f1ec; }
-  @media (prefers-color-scheme: dark) {
-    :root { --paper: #152126; --ink: #e4efed; --muted: #bdceca; --line: #95a9a8; --accent: #91ddbd; --tint: #213a36; }
-  }
-  * { box-sizing: border-box; }
-  html { font: 17px/1.55 Inter, system-ui, sans-serif; }
-  body { margin: 0 auto; padding: 2rem 1.25rem 4rem; max-width: 64rem; background: var(--paper); color: var(--ink); }
-  h1, h2 { font-family: "STIX Two Text", Georgia, serif; line-height: 1.16; }
-  h1 { font-size: 2.5rem; margin: 0 0 .5rem; }
-  h2 { font-size: 1.55rem; margin: 2rem 0 .4rem; }
-  p { max-width: 72ch; margin: .5rem 0; }
-  a { color: var(--accent); text-underline-offset: .15em; }
-  a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  code { font-family: "IBM Plex Mono", monospace; font-size: .9em; }
-  figure { margin: 1rem 0; }
-  .drawing { overflow-x: auto; border: 1px solid var(--line); border-radius: .4rem; }
-  svg { display: block; min-width: 42rem; width: 100%; height: auto; }
-  svg text { fill: var(--ink); font: 16px Inter, system-ui, sans-serif; }
-  svg .small { fill: var(--muted); font-size: 14px; }
-  svg rect { fill: var(--paper); stroke: var(--line); stroke-width: 1.5; rx: 6; }
-  svg .active { fill: var(--tint); stroke: var(--accent); }
-  svg .optional { stroke-dasharray: 5 4; }
-  svg .edge { fill: none; stroke: var(--line); stroke-width: 1.8; marker-end: url(#arrow); }
-  svg .handoff { stroke-dasharray: 6 4; }
-  svg a:hover rect, svg a:focus rect { stroke: var(--accent); stroke-width: 3; }
-  figcaption, .sources { color: var(--muted); font-size: .91rem; }
-  figcaption { margin-top: .5rem; }
-  .flow { display: flex; flex-wrap: wrap; gap: .5rem; list-style: none; padding: 0; margin: .75rem 0; align-items: center; }
-  .flow li { display: flex; align-items: center; gap: .5rem; }
-  .flow li + li::before { content: '→'; color: var(--muted); }
-  .flow span { border: 1px solid var(--line); border-radius: .25rem; padding: .35rem .6rem; }
-  .sources { margin-top: .65rem; }
-</style>
-<main>
-  <h1>Report API architecture</h1>
-  <p>Services using the C++ or Rust SDK record latency locally. Once per complete UTC minute, a background sender posts the aggregates to the HTTP service. The service acknowledges each batch after ClickHouse accepts the insert.</p>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9;
+    --surface: #ffffff;
+    --surface-2: #f1f4f8;
+    --ink: #0f172a;
+    --ink-soft: #334155;
+    --muted: #526277;
+    --border: #cbd5e1;
+    --border-strong: #94a3b8;
 
-  <figure>
-    <div class="drawing">
-      <svg viewBox="0 0 1000 490" role="img" aria-labelledby="overview-title overview-desc">
-        <title id="overview-title">Local recording, synchronous HTTP delivery and two query paths</title>
-        <desc id="overview-desc">Applications return after the enqueue attempt. The SDK collector aggregates observations and the sender delivers each completed UTC minute. SQL clients wait for the HTTP query and Grafana queries ClickHouse directly.</desc>
+    --teal: #0f766e;
+    --teal-bg: #ecfdf5;
+    --teal-border: #14b8a6;
+
+    --blue: #1d4ed8;
+    --blue-bg: #eff6ff;
+    --blue-border: #60a5fa;
+
+    --amber: #b45309;
+    --amber-bg: #fffbeb;
+    --amber-border: #f59e0b;
+
+    --purple: #6d28d9;
+    --purple-bg: #f5f3ff;
+    --purple-border: #a78bfa;
+
+    --rose: #be123c;
+    --rose-bg: #fff1f2;
+    --rose-border: #fb7185;
+
+    --band-1: #f8fafc;
+    --band-2: #f0fdfa;
+    --band-3: #eff6ff;
+    --band-4: #f8fafc;
+
+    --shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 6px 20px rgba(15, 23, 42, 0.04);
+    --radius: 10px;
+    --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
+    --font-mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0b1116;
+      --surface: #121b22;
+      --surface-2: #192530;
+      --ink: #e8eff5;
+      --ink-soft: #c7d5e2;
+      --muted: #93a7ba;
+      --border: #2a3a48;
+      --border-strong: #465d71;
+
+      --teal: #5eead4;
+      --teal-bg: #0f2928;
+      --teal-border: #2dd4bf;
+
+      --blue: #93c5fd;
+      --blue-bg: #12243b;
+      --blue-border: #60a5fa;
+
+      --amber: #fcd34d;
+      --amber-bg: #2b210e;
+      --amber-border: #f59e0b;
+
+      --purple: #c4b5fd;
+      --purple-bg: #221938;
+      --purple-border: #a78bfa;
+
+      --rose: #fda4af;
+      --rose-bg: #32151e;
+      --rose-border: #fb7185;
+
+      --band-1: #101820;
+      --band-2: #0d1f21;
+      --band-3: #101d2d;
+      --band-4: #101820;
+
+      --shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+    }
+  }
+
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #0b1116;
+    --surface: #121b22;
+    --surface-2: #192530;
+    --ink: #e8eff5;
+    --ink-soft: #c7d5e2;
+    --muted: #93a7ba;
+    --border: #2a3a48;
+    --border-strong: #465d71;
+
+    --teal: #5eead4;
+    --teal-bg: #0f2928;
+    --teal-border: #2dd4bf;
+
+    --blue: #93c5fd;
+    --blue-bg: #12243b;
+    --blue-border: #60a5fa;
+
+    --amber: #fcd34d;
+    --amber-bg: #2b210e;
+    --amber-border: #f59e0b;
+
+    --purple: #c4b5fd;
+    --purple-bg: #221938;
+    --purple-border: #a78bfa;
+
+    --rose: #fda4af;
+    --rose-bg: #32151e;
+    --rose-border: #fb7185;
+
+    --band-1: #101820;
+    --band-2: #0d1f21;
+    --band-3: #101d2d;
+    --band-4: #101820;
+
+    --shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; font-size: 16px; }
+  body {
+    margin: 0;
+    font-family: var(--font-sans);
+    line-height: 1.6;
+    background: var(--bg);
+    color: var(--ink);
+  }
+
+  /* Skip link for keyboard accessibility */
+  .skip-link {
+    position: absolute;
+    left: -9999px;
+    top: 8px;
+    background: var(--teal);
+    color: #fff;
+    padding: 6px 12px;
+    border-radius: 6px;
+    z-index: 100;
+  }
+  .skip-link:focus { left: 12px; }
+
+  /* Sticky top bar */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    background: color-mix(in srgb, var(--surface) 92%, transparent);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+  }
+  .topbar-inner {
+    max-width: 1240px;
+    margin: 0 auto;
+    padding: 10px 20px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    font-size: 0.95rem;
+    letter-spacing: -0.01em;
+    color: var(--ink);
+    text-decoration: none;
+  }
+  .brand-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+    background: var(--teal);
+    display: inline-block;
+  }
+  .topnav {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+  }
+  .topnav a {
+    color: var(--muted);
+    text-decoration: none;
+    font-size: 0.85rem;
+    font-weight: 500;
+    padding: 5px 10px;
+    border-radius: 6px;
+    transition: background 0.15s, color 0.15s;
+  }
+  .topnav a:hover, .topnav a:focus-visible {
+    color: var(--ink);
+    background: var(--surface-2);
+  }
+  .topnav a.active {
+    color: var(--teal);
+    background: var(--teal-bg);
+    font-weight: 600;
+  }
+  .theme-btn {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--ink-soft);
+    font: inherit;
+    font-size: 0.8rem;
+    font-weight: 500;
+    padding: 5px 11px;
+    border-radius: 6px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .theme-btn:hover { border-color: var(--border-strong); color: var(--ink); }
+
+  a { color: var(--teal); text-underline-offset: 3px; }
+  a:focus-visible, button:focus-visible {
+    outline: 2px solid var(--teal);
+    outline-offset: 2px;
+  }
+  code {
+    font-family: var(--font-mono);
+    font-size: 0.84em;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 1px 5px;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+
+  main {
+    max-width: 1240px;
+    margin: 0 auto;
+    padding: 24px 20px 72px;
+  }
+
+  /* Hero */
+  .hero {
+    margin-bottom: 18px;
+  }
+  .hero-kicker {
+    font-size: 0.78rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--teal);
+    margin: 0 0 6px;
+  }
+  .hero h1 {
+    margin: 0 0 10px;
+    font-size: clamp(1.6rem, 2.8vw, 2.15rem);
+    line-height: 1.22;
+    letter-spacing: -0.02em;
+  }
+  .hero-lead {
+    margin: 0;
+    font-size: 1.02rem;
+    color: var(--ink-soft);
+    max-width: 96ch;
+  }
+
+  /* Cards & Sections */
+  section.arch-section {
+    margin-top: 36px;
+    scroll-margin-top: 68px;
+  }
+  .section-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px 16px;
+    margin-bottom: 12px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  .section-head h2 {
+    margin: 0;
+    font-size: 1.35rem;
+    line-height: 1.3;
+    letter-spacing: -0.015em;
+  }
+  .section-tag {
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--muted);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    padding: 2px 9px;
+    border-radius: 999px;
+  }
+
+  /* Module contract strip */
+  .contract-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 10px;
+    margin: 0 0 14px;
+  }
+  .contract-item {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 13px;
+  }
+  .contract-item dt {
+    font-size: 0.74rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+    margin-bottom: 3px;
+  }
+  .contract-item dd {
+    margin: 0;
+    font-size: 0.87rem;
+    color: var(--ink-soft);
+  }
+
+  /* Toolbar & Lens buttons */
+  .diagram-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    overflow: hidden;
+  }
+  .diagram-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 14px;
+    background: var(--surface-2);
+    border-bottom: 1px solid var(--border);
+  }
+  .lens-group {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .lens-btn {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--ink-soft);
+    font: inherit;
+    font-size: 0.8rem;
+    font-weight: 500;
+    padding: 5px 11px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .lens-btn:hover { border-color: var(--border-strong); color: var(--ink); }
+  .lens-btn[aria-pressed="true"] {
+    background: var(--teal);
+    border-color: var(--teal);
+    color: #fff;
+    font-weight: 600;
+  }
+  :root[data-theme="dark"] .lens-btn[aria-pressed="true"] { color: #08201e; }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .lens-btn[aria-pressed="true"] { color: #08201e; }
+  }
+
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 14px;
+    font-size: 0.78rem;
+    color: var(--muted);
+  }
+  .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+  .swatch-line {
+    width: 24px;
+    height: 0;
+    border-top: 2px solid var(--blue);
+    display: inline-block;
+  }
+  .swatch-line.async { border-top-style: dashed; border-color: var(--amber); }
+  .swatch-line.opt { border-top-style: dotted; border-color: var(--purple); border-top-width: 2.5px; }
+  .swatch-line.hot { border-color: var(--teal); }
+
+  .lens-banner {
+    padding: 9px 16px;
+    font-size: 0.86rem;
+    color: var(--ink-soft);
+    background: var(--teal-bg);
+    border-bottom: 1px solid var(--border);
+  }
+  .lens-banner.warn { background: var(--rose-bg); color: var(--ink); }
+  .lens-banner strong { color: var(--ink); }
+
+  .svg-scroll {
+    overflow-x: auto;
+    padding: 12px 14px 10px;
+    background: var(--surface);
+  }
+  svg.arch-svg {
+    display: block;
+    width: 100%;
+    min-width: 860px;
+    height: auto;
+    font-family: var(--font-sans);
+  }
+
+  /* SVG semantic styles */
+  .band-rect { stroke: var(--border); stroke-width: 1; rx: 8; }
+  .band-1 { fill: var(--band-1); }
+  .band-2 { fill: var(--band-2); }
+  .band-3 { fill: var(--band-3); }
+  .band-4 { fill: var(--band-4); }
+  .band-label { fill: var(--muted); font-size: 12px; font-weight: 700; letter-spacing: 0.03em; }
+  .band-sub { fill: var(--muted); font-size: 10.5px; }
+
+  .node-box {
+    fill: var(--surface);
+    stroke: var(--border-strong);
+    stroke-width: 1.5;
+    rx: 8;
+    transition: stroke 0.15s, stroke-width 0.15s, opacity 0.2s;
+  }
+  .node-box.teal { fill: var(--teal-bg); stroke: var(--teal-border); }
+  .node-box.blue { fill: var(--blue-bg); stroke: var(--blue-border); }
+  .node-box.amber { fill: var(--amber-bg); stroke: var(--amber-border); }
+  .node-box.purple { fill: var(--purple-bg); stroke: var(--purple-border); stroke-dasharray: 6 4; }
+  .node-box.rose { fill: var(--rose-bg); stroke: var(--rose-border); }
+  .node-box.dashed { stroke-dasharray: 6 4; }
+
+  .svg-link { cursor: pointer; text-decoration: none; }
+  .svg-link:hover .node-box,
+  .svg-link:focus .node-box {
+    stroke: var(--teal);
+    stroke-width: 2.5;
+  }
+  .svg-link:focus { outline: none; }
+
+  .t-title { fill: var(--ink); font-size: 13.5px; font-weight: 700; }
+  .t-sub { fill: var(--ink-soft); font-size: 11.5px; }
+  .t-muted { fill: var(--muted); font-size: 11px; }
+  .t-mono { font-family: var(--font-mono); font-size: 11px; fill: var(--ink); }
+  .t-badge { font-size: 10.5px; font-weight: 700; }
+  .t-teal { fill: var(--teal); }
+  .t-blue { fill: var(--blue); }
+  .t-amber { fill: var(--amber); }
+  .t-purple { fill: var(--purple); }
+  .t-rose { fill: var(--rose); }
+
+  .edge { fill: none; stroke-width: 2; transition: opacity 0.2s, stroke-width 0.2s; }
+  .edge.sync-hot { stroke: var(--teal); }
+  .edge.sync { stroke: var(--blue); }
+  .edge.async { stroke: var(--amber); stroke-dasharray: 7 4; }
+  .edge.opt { stroke: var(--purple); stroke-dasharray: 4 3; }
+  .edge.probe { stroke: var(--border-strong); stroke-dasharray: 3 3; stroke-width: 1.5; }
+  .edge.danger { stroke: var(--rose); }
+
+  .pill-bg { fill: var(--surface); stroke: var(--border); stroke-width: 1; rx: 5; }
+  .pill-bg.teal { fill: var(--teal-bg); stroke: var(--teal-border); }
+  .pill-bg.blue { fill: var(--blue-bg); stroke: var(--blue-border); }
+  .pill-bg.amber { fill: var(--amber-bg); stroke: var(--amber-border); }
+  .pill-bg.purple { fill: var(--purple-bg); stroke: var(--purple-border); }
+  .pill-bg.rose { fill: var(--rose-bg); stroke: var(--rose-border); }
+
+  /* Highlighting dimmed state for overview lenses */
+  .dimmed { opacity: 0.18 !important; }
+  .fault-badge { opacity: 0; transition: opacity 0.2s; pointer-events: none; }
+  .show-faults .fault-badge { opacity: 1; }
+
+  /* Fault strip under overview */
+  .impact-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 10px;
+    padding: 12px 14px 14px;
+    border-top: 1px solid var(--border);
+    background: var(--surface-2);
+  }
+  .impact-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--teal);
+    border-radius: 6px;
+    padding: 9px 12px;
+    font-size: 0.84rem;
+    color: var(--ink-soft);
+  }
+  .impact-card.warn { border-left-color: var(--amber); }
+  .impact-card.danger { border-left-color: var(--rose); }
+  .impact-card.purple { border-left-color: var(--purple); }
+  .impact-card strong { display: block; color: var(--ink); margin-bottom: 3px; font-size: 0.86rem; }
+
+  /* Structured flow bars (for linear chains) */
+  .flow-lane {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+    margin-bottom: 14px;
+  }
+  .flow-lane-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .flow-lane-head h3 {
+    margin: 0;
+    font-size: 1rem;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .method-pill {
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: var(--blue-bg);
+    color: var(--blue);
+    border: 1px solid var(--blue-border);
+  }
+  .method-pill.teal { background: var(--teal-bg); color: var(--teal); border-color: var(--teal-border); }
+  .method-pill.purple { background: var(--purple-bg); color: var(--purple); border-color: var(--purple-border); }
+  .method-pill.amber { background: var(--amber-bg); color: var(--amber); border-color: var(--amber-border); }
+
+  .steps-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    gap: 10px;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    counter-reset: step;
+  }
+  .steps-row li {
+    position: relative;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 0.84rem;
+    color: var(--ink-soft);
+  }
+  .steps-row li strong {
+    display: block;
+    color: var(--ink);
+    font-size: 0.86rem;
+    margin-bottom: 3px;
+  }
+  .step-num {
+    display: inline-block;
+    font-family: var(--font-mono);
+    font-size: 0.74rem;
+    font-weight: 700;
+    color: var(--teal);
+    margin-right: 5px;
+  }
+
+  /* Interactive Phase Inspector */
+  .phase-inspector {
+    border-top: 1px solid var(--border);
+    background: var(--surface-2);
+    padding: 12px 16px;
+  }
+  .phase-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 10px;
+  }
+  .phase-tab {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--ink-soft);
+    font: inherit;
+    font-size: 0.82rem;
+    font-weight: 600;
+    padding: 5px 12px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .phase-tab[aria-selected="true"] {
+    background: var(--teal-bg);
+    border-color: var(--teal-border);
+    color: var(--teal);
+  }
+  .phase-detail {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 10px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+    font-size: 0.85rem;
+    color: var(--ink-soft);
+  }
+  .phase-detail strong { color: var(--ink); display: block; margin-bottom: 3px; }
+  .state-node { cursor: pointer; }
+  .state-node.selected .node-box { stroke-width: 3; stroke: var(--teal); }
+
+  /* Tables */
+  .table-wrap {
+    overflow-x: auto;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    margin-top: 14px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.85rem;
+    text-align: left;
+  }
+  th, td {
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  thead th {
+    background: var(--surface-2);
+    color: var(--ink);
+    font-weight: 700;
+    font-size: 0.8rem;
+    white-space: nowrap;
+  }
+  tbody tr:last-child td { border-bottom: none; }
+  td { color: var(--ink-soft); }
+  td strong { color: var(--ink); }
+
+  /* Callout boxes */
+  .callout {
+    margin-top: 12px;
+    padding: 11px 14px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--amber);
+    background: var(--amber-bg);
+    font-size: 0.86rem;
+    color: var(--ink-soft);
+  }
+  .callout.info { border-left-color: var(--blue); background: var(--blue-bg); }
+  .callout.danger { border-left-color: var(--rose); background: var(--rose-bg); }
+  .callout strong { color: var(--ink); }
+
+  /* Source links footer per section */
+  .sources {
+    margin-top: 12px;
+    font-size: 0.83rem;
+    color: var(--muted);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 12px;
+  }
+  .sources-label { font-weight: 700; color: var(--ink-soft); }
+  .sources a { white-space: nowrap; }
+
+  .two-col {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+    gap: 14px;
+    margin-top: 14px;
+  }
+
+  footer.page-foot {
+    margin-top: 44px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border);
+    font-size: 0.82rem;
+    color: var(--muted);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 8px;
+  }
+</style>
+</head>
+<body>
+<a class="skip-link" href="#overview">跳至架构总图</a>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="#overview"><span class="brand-dot" aria-hidden="true"></span>Report API 系统架构</a>
+    <nav class="topnav" aria-label="架构章节导航">
+      <a href="#overview" class="active">分层总图</a>
+      <a href="#spsc-ingress">无锁 SPSC 采集</a>
+      <a href="#window-lifecycle">整分切窗与回收</a>
+      <a href="#delivery-shutdown">投递重试与关闭</a>
+      <a href="#http-query-boundary">HTTP 写入与只读查询</a>
+      <a href="#runtime-deps">依赖与证据边界</a>
+    </nav>
+    <button type="button" class="theme-btn" id="themeToggle" aria-label="切换浅色或深色主题">
+      <span id="themeIcon" aria-hidden="true">◐</span>
+      <span id="themeLabel">跟随系统</span>
+    </button>
+  </div>
+</header>
+
+<main>
+  <!-- ==================== HERO + LAYERED OVERVIEW ==================== -->
+  <section id="overview" class="hero" style="scroll-margin-top: 68px;">
+    <p class="hero-kicker">Architecture Overview · Current Implementation</p>
+    <h1>Report API 分层架构总览</h1>
+    <p class="hero-lead">
+      <strong>一句话结论：</strong>Report API 为 C++17 与 Safe Rust 服务提供进程内零锁指标采集与 UTC 整分 HDR 聚合，由每进程后台线程异步经无状态 Go <code>http-server</code> 同步幂等写入 ClickHouse（<code>metrics.realtime_metric</code>），并向分析端提供受控 HTTP 只读 SQL 与 Grafana 直连只读两条查询通道。
+    </p>
+  </section>
+
+  <div class="diagram-card" id="overviewCard">
+    <div class="diagram-toolbar">
+      <div class="lens-group" role="group" aria-label="总图链路高亮视角">
+        <button type="button" class="lens-btn" data-lens="all" aria-pressed="true">全部链路</button>
+        <button type="button" class="lens-btn" data-lens="write" aria-pressed="false">写入主链路（采集 → 投递 → 落库）</button>
+        <button type="button" class="lens-btn" data-lens="query" aria-pressed="false">HTTP 只读查询</button>
+        <button type="button" class="lens-btn" data-lens="grafana" aria-pressed="false">Grafana 直连旁路</button>
+        <button type="button" class="lens-btn" data-lens="fault" aria-pressed="false">故障影响面</button>
+      </div>
+      <div class="legend" aria-label="图例">
+        <span class="legend-item"><span class="swatch-line hot"></span>热路径（入环即返回）</span>
+        <span class="legend-item"><span class="swatch-line"></span>同步调用（调用方等待）</span>
+        <span class="legend-item"><span class="swatch-line async"></span>后台异步交接</span>
+        <span class="legend-item"><span class="swatch-line opt"></span>可选 / 独立直连旁路</span>
+      </div>
+    </div>
+
+    <div class="lens-banner" id="lensBanner" aria-live="polite">
+      <strong>全局边界：</strong>业务热线程仅写本线程 SPSC 环，<strong>不等待</strong>聚合、HTTP 或 ClickHouse；点击图中任意模块节点可跳转至内部机制详图。
+    </div>
+
+    <div class="svg-scroll">
+      <svg id="overviewSvg" class="arch-svg" viewBox="0 0 1180 706" role="img" aria-labelledby="ov-title ov-desc">
+        <title id="ov-title">Report API 自上而下分层架构总图</title>
+        <desc id="ov-desc">展示调用方与消费入口层、进程内 SDK 采集与发送层、无状态 HTTP 接入服务层以及 ClickHouse 存储与权限隔离层，区分热路径入环、后台异步交接、同步 HTTP 调用与 Grafana 直连旁路。</desc>
         <defs>
-          <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 10 5 0 10z" fill="var(--line)"/></marker>
+          <marker id="arr-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M0 1 L9 5 L0 9 Z" fill="var(--teal)"/>
+          </marker>
+          <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M0 1 L9 5 L0 9 Z" fill="var(--blue)"/>
+          </marker>
+          <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M0 1 L9 5 L0 9 Z" fill="var(--amber)"/>
+          </marker>
+          <marker id="arr-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M0 1 L9 5 L0 9 Z" fill="var(--purple)"/>
+          </marker>
+          <marker id="arr-gray" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0 1 L9 5 L0 9 Z" fill="var(--border-strong)"/>
+          </marker>
         </defs>
-        <g class="edges">
-          <path class="edge" d="M60 65v54"/><text class="small" x="75" y="99">submit latency and return</text>
-          <path class="edge handoff" d="M60 170v54"/><text class="small" x="75" y="202">collector closes a UTC minute</text>
-          <path class="edge" d="M60 275v54"/><text class="small" x="75" y="308">POST /v1/metrics/batches</text>
-          <path class="edge" d="M400 65v264"/><text class="small" x="415" y="307">POST /v1/query</text>
-          <path class="edge optional" d="M745 65v368"/><text class="small" x="760" y="406">Native SELECT · grafana_reader</text>
-          <path class="edge" d="M60 380v53"/><text class="small" x="75" y="412">INSERT with flush_id</text>
-          <path class="edge" d="M400 380v53"/><text class="small" x="415" y="412">execute read-only SQL</text>
+
+        <!-- Layer Swimlanes -->
+        <g id="ov-bands">
+          <rect class="band-rect band-1" x="8" y="10" width="1164" height="102"/>
+          <text class="band-label" x="22" y="48">入口与消费层</text>
+          <text class="band-sub" x="22" y="66">Callers &amp;</text>
+          <text class="band-sub" x="22" y="81">Consumers</text>
+
+          <rect class="band-rect band-2" x="8" y="138" width="1164" height="224"/>
+          <text class="band-label" x="22" y="218">进程内 SDK 层</text>
+          <text class="band-sub" x="22" y="236">C++17 / Rust</text>
+          <text class="band-sub" x="22" y="252">每 Reporter</text>
+          <text class="band-sub" x="22" y="267">2 后台线程</text>
+
+          <rect class="band-rect band-3" x="8" y="394" width="1164" height="114"/>
+          <text class="band-label" x="22" y="438">无状态接入层</text>
+          <text class="band-sub" x="22" y="456">http-server</text>
+          <text class="band-sub" x="22" y="471">Go 1.25 :8080</text>
+          <text class="band-sub" x="22" y="486">本地 :18080/:18180</text>
+
+          <rect class="band-rect band-4" x="8" y="586" width="1164" height="110"/>
+          <text class="band-label" x="22" y="628">存储与隔离层</text>
+          <text class="band-sub" x="22" y="646">ClickHouse</text>
+          <text class="band-sub" x="22" y="661">Native :9000</text>
+          <text class="band-sub" x="22" y="676">LZ4 / 可选 TLS</text>
         </g>
-        <g text-anchor="middle">
-          <a href="#recording"><rect x="32" y="12" width="296" height="53"/><text x="180" y="36">Application</text><text class="small" x="180" y="56">C++ · Rust</text></a>
-          <a href="#query"><rect x="372" y="12" width="296" height="53"/><text x="520" y="36">SQL client</text><text class="small" x="520" y="56">analysis or integration test</text></a>
-          <a href="grafana/dashboards/report-api.json"><rect class="optional" x="712" y="12" width="256" height="53"/><text x="840" y="36">Grafana</text><text class="small" x="840" y="56">root :3000 · traffic demo :3001</text></a>
-          <a href="#recording"><rect class="active" x="32" y="119" width="296" height="51"/><text x="180" y="142">Bounded input → collector</text><text class="small" x="180" y="161">full input drops the incoming observation</text></a>
-          <a href="#delivery"><rect x="32" y="224" width="296" height="51"/><text x="180" y="247">Bounded queue → sender</text><text class="small" x="180" y="266">sorted rows and one stable flush ID</text></a>
-          <a href="#ingest"><rect class="active" x="32" y="329" width="296" height="51"/><text x="180" y="352">HTTP service · batch handler</text><text class="small" x="180" y="372">validate, write, acknowledge</text></a>
-          <a href="#query"><rect class="active" x="372" y="329" width="296" height="51"/><text x="520" y="352">HTTP service · query handler</text><text class="small" x="520" y="372">validate SQL, bind values, return rows</text></a>
-          <a href="init.sql"><rect x="32" y="433" width="936" height="43"/><text x="500" y="460">ClickHouse · metrics.realtime_metric</text></a>
+
+        <!-- Edges Layer (under nodes so arrows attach cleanly) -->
+        <g id="ov-edges">
+          <!-- Write Path: App -> Collector -->
+          <g class="ov-item" data-groups="write">
+            <path class="edge sync-hot" d="M302 98 L302 152" marker-end="url(#arr-teal)"/>
+            <rect class="pill-bg teal" x="150" y="112" width="304" height="24"/>
+            <text class="t-sub" x="302" y="128" text-anchor="middle"><tspan class="t-badge t-teal">热路径</tspan> Record / Report 入本地环即返回（不等待下游）</text>
+          </g>
+
+          <!-- Write Path: Collector -> Sender (async minute rotation) -->
+          <g class="ov-item" data-groups="write">
+            <path class="edge async" d="M302 228 L302 280" marker-end="url(#arr-amber)"/>
+            <rect class="pill-bg amber" x="148" y="241" width="308" height="24"/>
+            <text class="t-sub" x="302" y="257" text-anchor="middle"><tspan class="t-badge t-amber">异步交接</tspan> UTC 整分快照排序 + flush_id（满则淘汰最旧）</text>
+          </g>
+
+          <!-- Write Path: Sender -> HTTP Batch -->
+          <g class="ov-item" data-groups="write">
+            <path class="edge sync" d="M302 350 L302 410" marker-end="url(#arr-blue)"/>
+            <rect class="pill-bg blue" x="138" y="366" width="328" height="28"/>
+            <text class="t-sub" x="302" y="384" text-anchor="middle"><tspan class="t-mono">POST /v1/metrics/batches</tspan> · 同步等 200（可选 Bearer）</text>
+          </g>
+
+          <!-- Write Path: HTTP Batch -> ClickHouse Write Pool -->
+          <g class="ov-item" data-groups="write">
+            <path class="edge sync" d="M302 496 L302 598" marker-end="url(#arr-blue)"/>
+            <rect class="pill-bg blue" x="146" y="514" width="312" height="38"/>
+            <text class="t-sub" x="302" y="530" text-anchor="middle">Native 19 列 INSERT（写超时 5s · 失败返回 503/504）</text>
+            <text class="t-muted" x="302" y="545" text-anchor="middle">insert_deduplicate=1 · token = flush_id</text>
+          </g>
+
+          <!-- HTTP Query Path: SQL Client -> HTTP Query -->
+          <g class="ov-item" data-groups="query">
+            <path class="edge sync" d="M649 98 L649 410" marker-end="url(#arr-blue)"/>
+            <rect class="pill-bg blue" x="518" y="232" width="262" height="40"/>
+            <text class="t-sub" x="649" y="249" text-anchor="middle"><tspan class="t-mono">POST /v1/query</tspan> · 同步等待结果</text>
+            <text class="t-muted" x="649" y="264" text-anchor="middle">可选 Bearer · 体限 1 MiB · 单条只读 SQL</text>
+          </g>
+
+          <!-- HTTP Query Path: HTTP Query -> ClickHouse Read Pool -->
+          <g class="ov-item" data-groups="query">
+            <path class="edge sync" d="M649 496 L649 598" marker-end="url(#arr-blue)"/>
+            <rect class="pill-bg blue" x="514" y="514" width="270" height="38"/>
+            <text class="t-sub" x="649" y="530" text-anchor="middle">Native 只读查询 · readonly=1 · @name 绑定</text>
+            <text class="t-muted" x="649" y="545" text-anchor="middle">限 10,000 行 · 超时 15s（读池或复用写池）</text>
+          </g>
+
+          <!-- Readiness Probe -> ClickHouse -->
+          <g class="ov-item" data-groups="query write">
+            <path class="edge probe" d="M875 496 L875 598" marker-end="url(#arr-gray)"/>
+            <rect class="pill-bg" x="832" y="521" width="86" height="24"/>
+            <text class="t-muted" x="875" y="537" text-anchor="middle">Ping (2s)</text>
+          </g>
+
+          <!-- Grafana Direct Bypass: Grafana -> ClickHouse -->
+          <g class="ov-item" data-groups="grafana">
+            <path class="edge opt" d="M1061 98 L1061 598" marker-end="url(#arr-purple)"/>
+            <rect class="pill-bg purple" x="960" y="232" width="202" height="40"/>
+            <text class="t-sub" x="1061" y="249" text-anchor="middle"><tspan class="t-badge t-purple">直连旁路</tspan> Native TCP :9000</text>
+            <text class="t-muted" x="1061" y="264" text-anchor="middle">不经过 http-server · 30s 超时</text>
+
+            <rect class="pill-bg purple" x="968" y="516" width="186" height="34"/>
+            <text class="t-muted" x="1061" y="531" text-anchor="middle">grafana_reader · readonly=1</text>
+            <text class="t-muted" x="1061" y="545" text-anchor="middle">十六进制筛选值解码查询</text>
+          </g>
+        </g>
+
+        <!-- Nodes Layer -->
+        <g id="ov-nodes">
+          <!-- Band 1 Nodes -->
+          <g class="ov-item" data-groups="write">
+            <a class="svg-link" href="#spsc-ingress">
+              <rect class="node-box" x="132" y="24" width="340" height="74"/>
+              <text class="t-title" x="302" y="48" text-anchor="middle">业务应用进程（C++17 / Safe Rust 宿主）</text>
+              <text class="t-sub" x="302" y="67" text-anchor="middle">热线程调 Record/Report；关闭时调 Close(timeout) 等排空</text>
+              <text class="t-muted" x="302" y="84" text-anchor="middle">含宿主机压测器 report_api_traffic / traffic（20 线程 1M QPS）</text>
+            </a>
+          </g>
+
+          <g class="ov-item" data-groups="query">
+            <a class="svg-link" href="#http-query-boundary">
+              <rect class="node-box" x="504" y="24" width="290" height="74"/>
+              <text class="t-title" x="649" y="48" text-anchor="middle">SQL 分析 / 集成测试客户端</text>
+              <text class="t-sub" x="649" y="67" text-anchor="middle">发送只读语句与标量参数 JSON</text>
+              <text class="t-muted" x="649" y="84" text-anchor="middle">同步等待列元数据 + 行数组响应</text>
+            </a>
+          </g>
+
+          <g class="ov-item" data-groups="grafana">
+            <a class="svg-link" href="#http-query-boundary">
+              <rect class="node-box purple" x="956" y="24" width="210" height="74"/>
+              <text class="t-title" x="1061" y="48" text-anchor="middle">Grafana 看板（可选）</text>
+              <text class="t-sub" x="1061" y="67" text-anchor="middle">主栈 :3000 · 演示栈 :3001</text>
+              <text class="t-muted" x="1061" y="84" text-anchor="middle">共享 4 面板 + 5 级联筛选</text>
+            </a>
+          </g>
+
+          <!-- Band 2 Nodes (SDK) -->
+          <g class="ov-item" data-groups="write">
+            <a class="svg-link" href="#spsc-ingress">
+              <rect class="node-box teal" x="132" y="154" width="340" height="74"/>
+              <text class="t-title" x="302" y="177" text-anchor="middle">每线程无锁 SPSC 环 → Collector 线程 ↗</text>
+              <text class="t-sub" x="302" y="196" text-anchor="middle">16,384×16B 槽 · 256B 缓存行隔离 · 500 µs 批量轮询</text>
+              <text class="t-muted" x="302" y="213" text-anchor="middle">独占 Series 准入、O(1) HDR 聚合与无锁 UTC 整分切窗</text>
+            </a>
+          </g>
+
+          <g class="ov-item" data-groups="write">
+            <a class="svg-link" href="#delivery-shutdown">
+              <rect class="node-box teal" x="132" y="282" width="340" height="68"/>
+              <text class="t-title" x="302" y="305" text-anchor="middle">有界批次队列 → Sender 线程 ↗</text>
+              <text class="t-sub" x="302" y="323" text-anchor="middle">10 排队 + 1 在途 · 共 ≤7 次尝试（含 6 次退避）</text>
+              <text class="t-muted" x="302" y="339" text-anchor="middle">C++: libcurl multi · Rust: 私有 Tokio + reqwest/rustls</text>
+            </a>
+          </g>
+
+          <!-- Band 3 Nodes (http-server) -->
+          <g class="ov-item" data-groups="write">
+            <a class="svg-link" href="#http-query-boundary">
+              <rect class="node-box blue" x="132" y="412" width="340" height="84"/>
+              <text class="t-title" x="302" y="435" text-anchor="middle">批量写入处理器 · /v1/metrics/batches ↗</text>
+              <text class="t-sub" x="302" y="454" text-anchor="middle">体限 16 MiB · ≤10,000 行 · 孤立代理对校验</text>
+              <text class="t-sub" x="302" y="471" text-anchor="middle">timestamp_ms_utc ≤ 2262-04-11 · 补齐 5 标签</text>
+              <text class="t-muted" x="302" y="487" text-anchor="middle">写库成功或去重回放均返回 HTTP 200</text>
+            </a>
+          </g>
+
+          <g class="ov-item" data-groups="query">
+            <a class="svg-link" href="#http-query-boundary">
+              <rect class="node-box blue" x="504" y="412" width="290" height="84"/>
+              <text class="t-title" x="649" y="435" text-anchor="middle">只读查询处理器 · /v1/query ↗</text>
+              <text class="t-sub" x="649" y="454" text-anchor="middle">sql_guard 词法扫描（单语句白名单）</text>
+              <text class="t-sub" x="649" y="471" text-anchor="middle">@name → {name:Type} 独立参数绑定</text>
+              <text class="t-muted" x="649" y="487" text-anchor="middle">先完整编码 JSON 再写 200，防半截响应</text>
+            </a>
+          </g>
+
+          <g class="ov-item" data-groups="write query">
+            <a class="svg-link" href="#runtime-deps">
+              <rect class="node-box" x="814" y="412" width="122" height="84"/>
+              <text class="t-title" x="875" y="435" text-anchor="middle">健康探针</text>
+              <text class="t-mono" x="875" y="455" text-anchor="middle">GET /healthz</text>
+              <text class="t-mono" x="875" y="472" text-anchor="middle">GET /readyz</text>
+              <text class="t-muted" x="875" y="488" text-anchor="middle">无鉴权 · 2s Ping</text>
+            </a>
+          </g>
+
+          <!-- Band 4 Storage (ClickHouse) -->
+          <g class="ov-item" data-groups="write query grafana">
+            <a class="svg-link" href="init.sql">
+              <rect class="node-box" x="132" y="600" width="1034" height="84"/>
+              <text class="t-title" x="649" y="621" text-anchor="middle">ClickHouse · metrics.realtime_metric（MergeTree · 按月分区 · TTL 90 天 · 去重窗口 100,000 块）</text>
+            </a>
+          </g>
+
+          <!-- 3 Storage Pool / Role Boxes inside ClickHouse -->
+          <g class="ov-item" data-groups="write">
+            <rect class="node-box blue" x="146" y="634" width="312" height="40"/>
+            <text class="t-sub" x="302" y="651" text-anchor="middle"><tspan font-weight="700">写连接池</tspan>（CLICKHOUSE_USER · 16 并发）</text>
+            <text class="t-muted" x="302" y="666" text-anchor="middle">持久化聚合行 · 拥有块级去重状态</text>
+          </g>
+
+          <g class="ov-item" data-groups="query">
+            <rect class="node-box blue dashed" x="504" y="634" width="290" height="40"/>
+            <text class="t-sub" x="649" y="651" text-anchor="middle"><tspan font-weight="700">可选读池</tspan>（CLICKHOUSE_READ_USER）</text>
+            <text class="t-muted" x="649" y="666" text-anchor="middle">未配置则复用写池；每查询强制 readonly=1</text>
+          </g>
+
+          <g class="ov-item" data-groups="grafana">
+            <rect class="node-box purple" x="956" y="634" width="198" height="40"/>
+            <text class="t-sub" x="1055" y="651" text-anchor="middle"><tspan font-weight="700">grafana_reader</tspan></text>
+            <text class="t-muted" x="1055" y="666" text-anchor="middle">GRANT SELECT · readonly=1</text>
+          </g>
+        </g>
+
+        <!-- Fault Impact Overlays (visible when Fault Lens selected) -->
+        <g id="ov-faults">
+          <g class="fault-badge">
+            <rect class="pill-bg rose" x="352" y="139" width="152" height="20"/>
+            <text class="t-badge t-rose" x="428" y="153" text-anchor="middle">满环：本地丢弃新样本</text>
+          </g>
+          <g class="fault-badge">
+            <rect class="pill-bg rose" x="336" y="267" width="178" height="20"/>
+            <text class="t-badge t-rose" x="425" y="281" text-anchor="middle">队列满/永久拒绝：永久空洞</text>
+          </g>
+          <g class="fault-badge">
+            <rect class="pill-bg rose" x="478" y="396" width="170" height="20"/>
+            <text class="t-badge t-rose" x="563" y="410" text-anchor="middle">宕机：积压+查旧，不影响热路径</text>
+          </g>
+          <g class="fault-badge">
+            <rect class="pill-bg rose" x="942" y="346" width="224" height="22"/>
+            <text class="t-badge t-rose" x="1054" y="361" text-anchor="middle">http-server 宕机时 Grafana 仍可读历史</text>
+          </g>
+          <g class="fault-badge">
+            <rect class="pill-bg rose" x="488" y="560" width="320" height="22"/>
+            <text class="t-badge t-rose" x="648" y="575" text-anchor="middle">DB 不可用：写入积压重试，所有查询返回失败/停滞</text>
+          </g>
         </g>
       </svg>
     </div>
-    <figcaption>Applications can keep recording through an HTTP or database outage. Delivery delays make queries stale. An evicted or rejected batch leaves a gap for both SQL clients and Grafana.</figcaption>
-  </figure>
-  <nav aria-label="Architecture details"><a href="#recording">Recording</a> · <a href="#rotation">Rotation</a> · <a href="#delivery">Delivery and shutdown</a> · <a href="#ingest">HTTP inserts</a> · <a href="#query">Read-only SQL</a></nav>
 
-  <section id="recording">
-    <h2>Recording a latency observation</h2>
-    <p>Each SDK groups observations by metric name and five positional tags. Call <code>Stats()</code> in C++ or <code>stats()</code> in Rust for observation and delivery counters.</p>
-    <p>Each host load generator sends <code>user_req</code> observations to one reporter per process. At one million calls per second, both use 20 producers with a common 10 ms deadline and 500 individual calls per producer per tick. The <code>--qps</code> target counts local SDK calls per second. Grafana shows the recorded rate after a full minute reaches ClickHouse. <a href="cpp/tests/traffic.cpp">C++ generator</a> · <a href="rust/examples/traffic.rs">Rust generator</a> · <a href="test/README.md">Load test commands</a></p>
-    <p>C++ recording path</p>
-    <ol class="flow" aria-label="C++ recording path"><li><span>RegisterSeries → 4B SeriesHandle (cold)</span></li><li><span>ThreadRecorder::Record writes 16B POD to per-thread SPSC ring</span></li><li><span>Collector batch-polls rings every 500 µs (lock-free)</span></li><li><span>O(1) array index by series_id into HDR accumulator</span></li></ol>
-    <p>C++ gives each producer thread an owned 256-byte-separated lock-free SPSC ring (default 16,384 slots, pre-faulted and optionally <code>mlock</code>-pinned at attachment). <code>ThreadRecorder::Record(handle, value)</code> packs all hot metadata into one L1 cache line and executes zero locks, zero heap allocations, zero syscalls, zero Acquire barriers and zero atomic RMWs. Legacy <code>Report()</code> reuses the same per-thread SPSC ring through a thread-local zero-allocation-on-hit key cache. Full rings count drops on producer-local cache lines; retired rings drain completely before cleanup. Only the collector touches active windows and accumulators. <a href="cpp/include/report_api/reporter.h">C++ API</a> · <a href="cpp/src/observation_ingress.cpp">C++ SPSC ingress</a> · <a href="cpp/src/reporter.cpp">Collector polling</a> · <a href="cpp/src/window_manager.cpp">C++ indexed window</a> · <a href="DECISIONS.md#d015-replace-c-sharded-mutex-ingress-with-per-thread-spsc-rings-and-series-handles">D015 · C++ per-thread SPSC</a></p>
-    <p>Rust recording path</p>
-    <ol class="flow" aria-label="Rust recording path"><li><span>register_series → 4B SeriesHandle (cold)</span></li><li><span>ThreadRecorder::record writes 16B atomic slot to per-thread SPSC ring</span></li><li><span>Collector batch-polls rings every 500 µs (lock-free)</span></li><li><span>O(1) Vec index by series_id into HDR accumulator</span></li></ol>
-    <p>Rust preserves <code>#![forbid(unsafe_code)]</code> and zero new dependencies using 256-byte-separated lock-free SPSC rings (default 16,384 × 16-byte <code>AtomicU64</code>/<code>AtomicI64</code> slots, pre-faulted on attachment). <code>ThreadRecorder</code> is <code>Send + !Sync</code> so single-thread hot-path ownership is enforced at compile time with zero locks, zero heap allocations, zero syscalls and zero atomic RMWs. Legacy <code>report()</code> reuses the same per-thread SPSC ring via a thread-local zero-allocation-on-hit key cache, with a two-recording-rotation grace period before reclaiming inactive dynamic IDs. <a href="rust/src/lib.rs">Rust API</a> · <a href="rust/src/ingress.rs">Rust SPSC ingress</a> · <a href="rust/src/window.rs">Rust indexed window</a> · <a href="rust/src/accumulator.rs">HDR aggregates</a> · <a href="DECISIONS.md#d016-adopt-per-thread-safe-rust-spsc-rings-and-series-handles">D016 · Rust per-thread SPSC</a></p>
+    <div class="impact-grid" aria-label="关键故障与等待边界">
+      <div class="impact-card">
+        <strong>业务热路径零阻塞</strong>
+        <code>ThreadRecorder::Record/record</code> 仅写入本线程 SPSC 环，零锁、零堆分配、零系统调用；环满立即丢弃新样本并递增本线程 <code>dropped_queue_full_observations</code>。
+      </div>
+      <div class="impact-card warn">
+        <strong>HTTP 服务 / DB 故障：积压与数据新鲜度滞后</strong>
+        写入端宕机时业务仍正常采集，批次在有界队列（10 排队 + 1 在途）中滞留重试；查询端数据变旧或返回 <code>503/504</code>。
+      </div>
+      <div class="impact-card danger">
+        <strong>不可恢复空洞条件</strong>
+        队列满淘汰最旧批次、遇永久拒收（非 200 且非 408/429/5xx，含 3xx/4xx）、7 次尝试耗尽、或 <code>Close(timeout)</code> 超时中断未送达批次，均会对 SQL 与 Grafana 留下永久分钟空洞。
+      </div>
+      <div class="impact-card purple">
+        <strong>Grafana 独立只读面</strong>
+        <code>http-server</code> 宕机时，Grafana 通过 <code>grafana_reader</code> 直连 ClickHouse 仍可查询历史数据，但无新分钟入库；ClickHouse 宕机则全部读写受阻。
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== DETAIL 1: LOCK-FREE SPSC INGRESS ==================== -->
+  <section id="spsc-ingress" class="arch-section">
+    <div class="section-head">
+      <h2>1. 每线程无锁 SPSC 采集与双路径统一输入协议</h2>
+      <span class="section-tag">并发 / 内存序 / 缓存命中 · D015 &amp; D016</span>
+    </div>
+
+    <dl class="contract-strip">
+      <div class="contract-item">
+        <dt>使用者与入口</dt>
+        <dd>业务热线程：冷路径 <code>RegisterSeries</code> + <code>CreateThreadRecorder</code> 后调 <code>Record/record</code>；兼容调用 <code>Report/report</code>。</dd>
+      </div>
+      <div class="contract-item">
+        <dt>输入与校验</dt>
+        <dd>非负整数值（单位无关，落库默认微秒）+ <code>metric_name</code> + 至多 5 位置标签；负值记入 <code>invalid_intervals</code> 并丢弃。</dd>
+      </div>
+      <div class="contract-item">
+        <dt>状态归属</dt>
+        <dd>每条环 1 生产者独占 <code>write_idx</code>；<code>Collector</code> 单消费线程独占 <code>read_idx</code>、本地 SoA 元数据镜像、活跃窗口槽与 HDR 直方图。</dd>
+      </div>
+      <div class="contract-item">
+        <dt>输出与隔离</dt>
+        <dd>O(1) 写入对应 <code>series_id</code> 的 HDR 累加器；<code>pinned</code> 句柄预留 <code>max_active_series</code> 配额，防止动态键挤占。</dd>
+      </div>
+    </dl>
+
+    <div class="diagram-card">
+      <div class="svg-scroll">
+        <svg class="arch-svg" viewBox="0 0 1140 430" role="img" aria-labelledby="spsc-title spsc-desc">
+          <title id="spsc-title">双路径统一每线程无锁 SPSC 环与 Collector 批消费数据流</title>
+          <desc id="spsc-desc">展示预注册 SeriesHandle 零分配热路径与旧 Report 接口经线程本地 LocalKeyCache 统一写入 256 字节隔离的 SPSC 环，由 Collector 每 500 微秒无锁批量排空并 O(1) 索引写入 HDR 直方图的过程。</desc>
+
+          <!-- Zone backgrounds -->
+          <g id="spsc-zones">
+            <rect class="band-rect band-1" x="10" y="10" width="386" height="410"/>
+            <text class="band-label" x="24" y="32">生产者热线程（Per-Thread Producer）</text>
+
+            <rect class="band-rect band-2" x="412" y="10" width="316" height="410"/>
+            <text class="band-label" x="426" y="32">无锁 SPSC 环（256B 缓存行隔离）</text>
+
+            <rect class="band-rect band-3" x="744" y="10" width="386" height="410"/>
+            <text class="band-label" x="758" y="32">Collector 单消费线程（后台 500 µs 轮询）</text>
+          </g>
+
+          <!-- Edges -->
+          <g id="spsc-edges">
+            <!-- Handle path -> SPSC -->
+            <path class="edge sync-hot" d="M380 96 L428 96" marker-end="url(#arr-teal)"/>
+            <!-- Legacy hit -> SPSC -->
+            <path class="edge sync-hot" d="M380 232 L428 190" marker-end="url(#arr-teal)"/>
+            <!-- Legacy miss -> Registry -->
+            <path class="edge async" d="M204 276 L204 318" marker-end="url(#arr-amber)"/>
+            <!-- Registry -> Collector Meta sync (dashed bottom bridge) -->
+            <path class="edge async" d="M380 364 L760 364" marker-end="url(#arr-amber)"/>
+            <rect class="pill-bg amber" x="448" y="351" width="248" height="24"/>
+            <text class="t-muted" x="572" y="367" text-anchor="middle">registry_version (Release → Acquire) 懒同步</text>
+
+            <!-- SPSC -> Collector Drain -->
+            <path class="edge async" d="M712 138 L760 138" marker-end="url(#arr-amber)"/>
+            <!-- Collector Drain -> O(1) slots -->
+            <path class="edge sync" d="M936 184 L936 220" marker-end="url(#arr-blue)"/>
+            <!-- Retire arrow -->
+            <path class="edge probe" d="M712 290 L760 290" marker-end="url(#arr-gray)"/>
+          </g>
+
+          <!-- Producer Zone Nodes -->
+          <g id="spsc-producer">
+            <rect class="node-box teal" x="24" y="48" width="356" height="98"/>
+            <text class="t-title" x="38" y="70">路径 A：超低延迟句柄（SeriesHandle）</text>
+            <text class="t-sub" x="38" y="89">冷路径 RegisterSeries → 4B ID（pinned=true，槽代际 ≥ 1）</text>
+            <text class="t-sub" x="38" y="107">热路径 ThreadRecorder::Record / record（入环写 gen=0）</text>
+            <text class="t-muted" x="38" y="125">零锁 · 零堆分配 · 零 syscall · 零 RMW（Rust !Sync 保障）</text>
+
+            <rect class="node-box" x="24" y="168" width="356" height="108"/>
+            <text class="t-title" x="38" y="190">路径 B：兼容接口（Report / report）</text>
+            <text class="t-sub" x="38" y="209">1. 检查 reclaim_epoch（变则清空线程本地缓存）</text>
+            <text class="t-sub" x="38" y="227">2. 查线程本地开放寻址 LocalKeyCache（命中零分配）</text>
+            <text class="t-muted" x="38" y="245">3. 命中直接携带 (id, generation&gt;0) 复用同线程 SPSC 环</text>
+            <text class="t-muted" x="38" y="262">首次调用自动 AttachRing 并预缺页</text>
+
+            <rect class="node-box amber" x="24" y="318" width="356" height="86"/>
+            <text class="t-title" x="38" y="340">冷路径系列注册表（registry_mu 保护）</text>
+            <text class="t-sub" x="38" y="359">ObservationIngress / RegistryState（容 ≥ 4×limit）</text>
+            <text class="t-sub" x="38" y="376">满容记 dropped_new_series；动态键可晋升为 pinned</text>
+            <text class="t-muted" x="38" y="393">变更递增 registry_version；回收递增 reclaim_epoch</text>
+          </g>
+
+          <!-- SPSC Ring Zone Nodes -->
+          <g id="spsc-ring">
+            <rect class="node-box teal" x="428" y="48" width="284" height="106"/>
+            <text class="t-title" x="442" y="70">ProducerState（alignas(256) 隔离）</text>
+            <text class="t-mono" x="442" y="89">write_idx (store Release)</text>
+            <text class="t-sub" x="442" y="107">cached_read_idx（满环重读；Rust 在 Producer）</text>
+            <text class="t-sub" x="442" y="124">local_dropped_full · local_invalid</text>
+            <text class="t-muted" x="442" y="141">retired (Release)；closed (Relaxed，Rust 在 Ring)</text>
+
+            <rect class="node-box" x="428" y="168" width="284" height="86"/>
+            <text class="t-title" x="442" y="190">环形槽阵列（默认 16,384 × 16B）</text>
+            <text class="t-mono" x="442" y="209">{ series_id:u32, gen:u32, val:i64 }</text>
+            <text class="t-sub" x="442" y="227">写入槽：普通写 / Atomic Relaxed</text>
+            <text class="t-muted" x="442" y="243">附着时预缺页（C++ 可选 mlock 锁页）</text>
+
+            <rect class="node-box blue" x="428" y="268" width="284" height="68"/>
+            <text class="t-title" x="442" y="290">ConsumerState（alignas(256)）</text>
+            <text class="t-mono" x="442" y="309">read_idx (store Release)</text>
+            <text class="t-muted" x="442" y="325">两阶段退役：retired &amp;&amp; empty 后折叠计数</text>
+          </g>
+
+          <!-- Collector Zone Nodes -->
+          <g id="spsc-collector">
+            <rect class="node-box blue" x="760" y="48" width="356" height="136"/>
+            <text class="t-title" x="774" y="70">1. 批排空 Drain(phase)</text>
+            <text class="t-sub" x="774" y="89">• has_pending_rings (Acquire) 有新环才锁 rings_mu</text>
+            <text class="t-sub" x="774" y="107">• 按快照 w = write_idx (Acquire) 批量读取 [r, w)</text>
+            <text class="t-sub" x="774" y="125">• 校验 (id, gen) 与本地镜像；过期动态样本计</text>
+            <text class="t-sub" x="784" y="141">dropped_observations（不污染复用后的新系列）</text>
+            <text class="t-muted" x="774" y="160">• 批次末尾一次性 read_idx.store(r+avail, Release)</text>
+            <text class="t-muted" x="774" y="175">• 发现 retired &amp;&amp; empty 环 → 折叠计数后安全释放</text>
+
+            <rect class="node-box teal" x="760" y="220" width="356" height="116"/>
+            <text class="t-title" x="774" y="242">2. Collector 内聚 O(1) 索引聚合</text>
+            <text class="t-sub" x="774" y="261">• slots[series_id] 直接定位（热 SoA 与冷 keys 分离）</text>
+            <text class="t-sub" x="774" y="279">• 动态键准入：动态数 + pinned_count &lt; max_active</text>
+            <text class="t-sub" x="774" y="297">• HDR 直方图 [1, 10⁸] µs（2 位有效数字，0 µs 钳位为 1）</text>
+            <text class="t-muted" x="774" y="315">• 精确维护 sum（饱和防溢出）、min、max、overflows</text>
+            <text class="t-muted" x="774" y="330">• 窗口中动态键晋升 pinned → SyncMeta 内联扣减动态配额</text>
+
+            <rect class="node-box" x="760" y="348" width="356" height="56"/>
+            <text class="t-title" x="774" y="370">Collector 本地元数据镜像（稳态零锁）</text>
+            <text class="t-muted" x="774" y="389">keys[] · generations[] · flags[] · collector_rings[]</text>
+          </g>
+        </svg>
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>机制维度</th>
+            <th>C++17 SDK（<code>D015</code>）</th>
+            <th>Safe Rust SDK（<code>D016</code>）</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>内存安全与槽布局</strong></td>
+            <td>16B trivial POD <code>Sample</code>，<code>posix_memalign</code> 按页对齐并 <code>memset</code> 预缺页；热路径元数据（48B）压入单个 L1 缓存行，<code>ProducerState</code>/<code>ConsumerState</code> 以 <code>alignas(256)</code> 隔离防相邻行预取伪共享。</td>
+            <td>保持 <code>#![forbid(unsafe_code)]</code> 与零新增依赖；<code>#[repr(C, align(16))] SampleSlot { AtomicU64, AtomicI64 }</code>，<code>Relaxed</code> 读写配对 256B 隔离的 <code>Release/Acquire</code> 游标；本地游标存于 <code>RingProducer</code>（<code>Cell&lt;u64&gt;</code>），<code>closed</code> 存于 <code>SpscRing</code>。</td>
+          </tr>
+          <tr>
+            <td><strong>单线程所有权约束</strong></td>
+            <td>API 契约约定单线程独占 <code>ThreadRecorder</code>（不可并发调 <code>Record</code>）；析构设 <code>retired</code>。</td>
+            <td><code>RingProducer</code> 持 <code>Cell&lt;u64&gt;</code> 本地游标，自动成为 <code>Send + !Sync</code>，在编译期禁止跨线程并发调 <code>record</code>；<code>Drop</code> 设 <code>retired</code>。</td>
+          </tr>
+          <tr>
+            <td><strong>物理页锁定与核亲和</strong></td>
+            <td>支持 <code>Config::lock_ring_memory = true</code>（按页 <code>mlock/munlock</code>）与 <code>Config::worker_thread_init</code> 回调。</td>
+            <td>拒绝引入 FFI <code>unsafe</code> 锁页（Linux 可由进程启动调 <code>mlockall</code>）；附着时逐槽初始化预缺页，支持 <code>Config::worker_thread_init</code>。</td>
+          </tr>
+          <tr>
+            <td><strong>HDR 百分位与旧接口缓存</strong></td>
+            <td><code>hdrhistogram_c</code>；<code>thread_local LegacyThreadTable</code>（附着失败记 <code>attach_failed</code> 避免反复分配）。</td>
+            <td><code>hdrhistogram 7</code>（最近秩取整对齐 C++ 契约）；<code>thread_local! + try_with</code> 防 TLS 销毁期 panic，单态化开放寻址 <code>LocalKeyCache</code>。</td>
+          </tr>
+          <tr>
+            <td><strong>统计快照一致性</strong></td>
+            <td><code>Stats()</code> 合并全局原子计数并遍历 <code>all_rings_</code> + <code>retired_*</code>，环满/负值计数立即可见，不抢占 Collector 队列。</td>
+            <td><code>stats()</code> 语义完全对等；18 项字段（16 项计数/计量 + 最近成功时间与错误）与 C++ <code>ReporterStats</code> 保持一致。</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p class="sources">
+      <span class="sources-label">源码与决策核对：</span>
+      <a href="cpp/include/report_api/reporter.h">cpp/include/report_api/reporter.h</a>
+      <a href="cpp/src/observation_ingress.h">cpp/src/observation_ingress.h</a>
+      <a href="cpp/src/observation_ingress.cpp">cpp/src/observation_ingress.cpp</a>
+      <a href="cpp/src/collector.cpp">cpp/src/collector.cpp</a>
+      <a href="cpp/src/accumulator.cpp">cpp/src/accumulator.cpp</a>
+      <a href="rust/src/ingress.rs">rust/src/ingress.rs</a>
+      <a href="rust/src/collector.rs">rust/src/collector.rs</a>
+      <a href="rust/src/stats.rs">rust/src/stats.rs</a>
+      <a href="rust/src/accumulator.rs">rust/src/accumulator.rs</a>
+      <a href="DECISIONS.md#d015-replace-c-sharded-mutex-ingress-with-per-thread-spsc-rings-and-series-handles">D015</a>
+      <a href="DECISIONS.md#d016-adopt-per-thread-safe-rust-spsc-rings-and-series-handles">D016</a>
+    </p>
   </section>
 
-  <section id="rotation">
-    <h2>Closing a UTC minute</h2>
-    <p>Both C++ and Rust drain each per-thread SPSC ring's current <code>write_idx</code> snapshot without locking producers, keeping boundary skew within the ~500 µs default polling interval.</p>
-    <ol class="flow" aria-label="Completed window path"><li><span>Detach complete window</span></li><li><span>Compute percentiles</span></li><li><span>Sort rows by series key</span></li><li><span>Assign batch ID and enqueue</span></li></ol>
-    <p>Warm-up ends when the timer opens the first UTC minute window. Valid reports before then leave the accepted and drop counters at zero. A missed whole minute discards the active window. <code>dropped_partial_window_observations</code> counts its samples and each valid report skipped until the timer opens another window. Closing the reporter adds the remaining partial window's sample count.</p>
-    <p class="sources"><a href="cpp/src/reporter.cpp">C++ timer and close sequence</a> · <a href="rust/src/reporter.rs">Rust timer and final cut</a> · <a href="README.md#window-and-aggregation-semantics">Minute and percentile contracts</a> · <a href="DECISIONS.md#d010-exclude-warm-up-from-partial-window-loss">D010 · warm-up statistics</a></p>
+  <!-- ==================== DETAIL 2: UTC WINDOW LIFECYCLE & RECLAMATION ==================== -->
+  <section id="window-lifecycle" class="arch-section">
+    <div class="section-head">
+      <h2>2. UTC 整分切窗状态机与动态 ID 两轮安全回收</h2>
+      <span class="section-tag">生命周期 / 时钟容错 / 跨窗安全回收 · D010</span>
+    </div>
+
+    <dl class="contract-strip">
+      <div class="contract-item">
+        <dt>调度时钟与边界</dt>
+        <dd>基于单调时钟（<code>steady_clock</code> / <code>Instant</code>）等待至下一 UTC 整分；步进 <code>500 µs</code> 排空环，不锁生产者，边界偏斜 ≤ ~500 µs。</dd>
+      </div>
+      <div class="contract-item">
+        <dt>时钟回拨防护</dt>
+        <dd>等待时长以 <code>min(next - observed, 60s + 1s)</code> 限幅，且若 <code>next == boundary</code> 顺推 60s，避免系统时钟回拨卡死或切出微窗口。</dd>
+      </div>
+      <div class="contract-item">
+        <dt>热路径零读钟</dt>
+        <dd>观测写入不读墙钟；由后台定时器统一归属名义整分窗口；跳过整分则整窗丢弃，避免持久化时长不明的污染窗口。</dd>
+      </div>
+      <div class="contract-item">
+        <dt>动态 ID 回收约束</dt>
+        <dd>仅回收非 <code>pinned</code> 的动态 <code>Report()</code> 槽位，强制连续 2 个不活跃 <code>Recording</code> 整分宽限期，避免与并发注册竞态。</dd>
+      </div>
+    </dl>
+
+    <div class="diagram-card">
+      <div class="svg-scroll">
+        <svg id="lifecycleSvg" class="arch-svg" viewBox="0 0 1120 330" role="img" aria-labelledby="lc-title lc-desc">
+          <title id="lc-title">Collector 四阶段状态迁移与关闭路径</title>
+          <desc id="lc-desc">展示 Warming、Recording、Recovering、Stopped 四个状态的转换条件，以及各状态下样本排空、切窗入队和 dropped_partial_window_observations 计数归属。</desc>
+
+          <!-- Transitions -->
+          <g id="lc-edges">
+            <!-- Start marker -> Warming -->
+            <circle cx="24" cy="158" r="6" fill="var(--teal)"/>
+            <path class="edge sync-hot" d="M30 158 L64 158" marker-end="url(#arr-teal)"/>
+
+            <!-- Warming self-loop (missed minute during warm-up) -->
+            <path class="edge probe" d="M120 108 C120 46, 224 46, 224 108" marker-end="url(#arr-gray)"/>
+            <rect class="pill-bg" x="72" y="28" width="200" height="24"/>
+            <text class="t-muted" x="172" y="44" text-anchor="middle">预热错过整分：丢弃，不计丢失</text>
+
+            <!-- Warming -> Recording -->
+            <path class="edge sync-hot" d="M276 158 L354 158" marker-end="url(#arr-teal)"/>
+            <rect class="pill-bg teal" x="282" y="114" width="66" height="36"/>
+            <text class="t-muted" x="315" y="129" text-anchor="middle">首整分</text>
+            <text class="t-muted" x="315" y="143" text-anchor="middle">开窗</text>
+
+            <!-- Recording self-loop (normal minute rotation) -->
+            <path class="edge sync" d="M412 108 C412 36, 526 36, 526 108" marker-end="url(#arr-blue)"/>
+            <rect class="pill-bg blue" x="342" y="18" width="256" height="38"/>
+            <text class="t-sub" x="470" y="34" text-anchor="middle">正常整分：Drain → Rotate 排序入队</text>
+            <text class="t-muted" x="470" y="49" text-anchor="middle">触发动态 ID 两轮不活跃回收</text>
+
+            <!-- Recording -> Recovering (missed whole minute) -->
+            <path class="edge danger" d="M582 142 C618 112, 640 112, 672 142" marker-end="url(#arr-amber)"/>
+            <rect class="pill-bg rose" x="562" y="76" width="136" height="36"/>
+            <text class="t-badge t-rose" x="630" y="92" text-anchor="middle">observed ≥ b+60s</text>
+            <text class="t-muted" x="630" y="106" text-anchor="middle">整窗 Discard 计丢失</text>
+
+            <!-- Recovering -> Recording (next clean boundary) -->
+            <path class="edge async" d="M672 178 C638 206, 616 206, 582 178" marker-end="url(#arr-teal)"/>
+            <rect class="pill-bg teal" x="564" y="206" width="132" height="34"/>
+            <text class="t-muted" x="630" y="221" text-anchor="middle">下个正常整分到达</text>
+            <text class="t-muted" x="630" y="234" text-anchor="middle">重开新窗（不回收）</text>
+
+            <!-- Recovering self-loop (consecutive missed minutes) -->
+            <path class="edge danger" d="M726 108 C726 48, 822 48, 822 108" marker-end="url(#arr-amber)"/>
+            <rect class="pill-bg amber" x="706" y="28" width="144" height="24"/>
+            <text class="t-muted" x="778" y="44" text-anchor="middle">连续错过：继续计丢失</text>
+
+            <!-- Any -> Stopped bottom bus -->
+            <path class="edge danger" d="M172 208 L172 284 L1012 284 L1012 212" marker-end="url(#arr-amber)"/>
+            <path class="edge danger" d="M470 208 L470 284"/>
+            <path class="edge danger" d="M774 208 L774 284"/>
+            <rect class="pill-bg rose" x="272" y="270" width="576" height="28"/>
+            <text class="t-sub" x="560" y="288" text-anchor="middle"><tspan class="t-badge t-rose">Close() 触发</tspan> 到期先做边界检查（补切或丢弃）→ Drain → Discard 末残窗 → CloseQueue</text>
+          </g>
+
+          <!-- State Nodes (clickable to inspect) -->
+          <g id="lc-states">
+            <g class="state-node selected" data-phase="warming" tabindex="0" role="button" aria-label="查看 Warming 状态详情">
+              <rect class="node-box" x="68" y="108" width="208" height="100"/>
+              <text class="t-title" x="172" y="134" text-anchor="middle">Warming（预热）</text>
+              <text class="t-sub" x="172" y="154" text-anchor="middle">等待首个 UTC 整分边界</text>
+              <text class="t-muted" x="172" y="173" text-anchor="middle">Drain：排空丢弃</text>
+              <text class="t-badge t-teal" x="172" y="194" text-anchor="middle">accepted=0 · partial_drop=0</text>
+            </g>
+
+            <g class="state-node" data-phase="recording" tabindex="0" role="button" aria-label="查看 Recording 状态详情">
+              <rect class="node-box teal" x="358" y="108" width="224" height="100"/>
+              <text class="t-title" x="470" y="134" text-anchor="middle">Recording（正常记录）</text>
+              <text class="t-sub" x="470" y="154" text-anchor="middle">唯一向活跃窗口 HDR 写入</text>
+              <text class="t-muted" x="470" y="173" text-anchor="middle">整分 Rotate 产出非空批次</text>
+              <text class="t-badge t-teal" x="470" y="194" text-anchor="middle">accepted++ · 正常统计</text>
+            </g>
+
+            <g class="state-node" data-phase="recovering" tabindex="0" role="button" aria-label="查看 Recovering 状态详情">
+              <rect class="node-box amber" x="674" y="108" width="200" height="100"/>
+              <text class="t-title" x="774" y="134" text-anchor="middle">Recovering（丢分恢复）</text>
+              <text class="t-sub" x="774" y="154" text-anchor="middle">已跳过整分，等下一边界</text>
+              <text class="t-muted" x="774" y="173" text-anchor="middle">Drain：排空不入 HDR</text>
+              <text class="t-badge t-amber" x="774" y="194" text-anchor="middle">partial_drop += 排空数</text>
+            </g>
+
+            <g class="state-node" data-phase="stopped" tabindex="0" role="button" aria-label="查看 Stopped 状态详情">
+              <rect class="node-box rose" x="926" y="108" width="174" height="100"/>
+              <text class="t-title" x="1013" y="134" text-anchor="middle">Stopped（终止）</text>
+              <text class="t-sub" x="1013" y="154" text-anchor="middle">停止接纳，关闭队列</text>
+              <text class="t-muted" x="1013" y="173" text-anchor="middle">末残窗计入 partial_drop</text>
+              <text class="t-badge t-rose" x="1013" y="194" text-anchor="middle">仅 Sender 继续排空</text>
+            </g>
+          </g>
+        </svg>
+      </div>
+
+      <!-- Interactive Phase Inspector -->
+      <div class="phase-inspector">
+        <div class="phase-tabs" role="tablist" aria-label="状态机阶段详情切换">
+          <button type="button" class="phase-tab" role="tab" data-phase="warming" aria-selected="true">Warming 预热</button>
+          <button type="button" class="phase-tab" role="tab" data-phase="recording" aria-selected="false">Recording 正常记录</button>
+          <button type="button" class="phase-tab" role="tab" data-phase="recovering" aria-selected="false">Recovering 丢分恢复</button>
+          <button type="button" class="phase-tab" role="tab" data-phase="stopped" aria-selected="false">Stopped 停止关闭</button>
+        </div>
+        <div class="phase-detail" id="phaseDetail" aria-live="polite">
+          <div><strong>Drain() 行为</strong>排空每条 SPSC 环中的样本并直接静默丢弃（不创建 HDR 直方图，也不增加丢失计数）。</div>
+          <div><strong>边界事件处理</strong>首个整分正常到达时切入 <code>Recording</code> 并以该整分作为窗口时间戳（无历史数据可发）；若预热期间错过整分则保持 <code>Warming</code>。</div>
+          <div><strong>计数语义（D010）</strong>合法调用既不计入 <code>accepted_observations</code> 也不计入 <code>dropped_partial_window_observations</code>，避免健康启动期误报百万级丢弃。</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="flow-lane" style="margin-top: 14px;">
+      <div class="flow-lane-head">
+        <h3><span class="method-pill amber">动态 ID 回收</span> 非 <code>pinned</code> 槽位两轮宽限回收机制（防止长时间运行耗尽注册表）</h3>
+      </div>
+      <ol class="steps-row">
+        <li>
+          <strong><span class="step-num">01</span>记录本窗活跃 ID</strong>
+          仅当刚关闭的窗口处于 <code>Recording</code> 时，<code>Collector::RotateWindow</code> 原地扫描本窗 <code>active_ids</code> 并清除活跃槽的 <code>FLAG_INACTIVE_ONCE</code>（漏分恢复 <code>MissWindow</code> 亦重置宽限标）。
+        </li>
+        <li>
+          <strong><span class="step-num">02</span>首轮不活跃：打宽限标</strong>
+          已分配且 <code>!pinned</code>、本窗未出现的槽位，首次仅置位 <code>FLAG_INACTIVE_ONCE</code>，<strong>不立即回收</strong>——保护在 <code>Drain()</code> 与 <code>Rotate()</code> 间隙新注册或预热期的键。
+        </li>
+        <li>
+          <strong><span class="step-num">03</span>次轮仍不活跃：入空闲表</strong>
+          连续第二个 <code>Recording</code> 整分仍不活跃时，加 <code>registry_mu</code> 删 <code>key_to_id</code>、置 <code>allocated=false</code>、压入 <code>free_ids</code>，并递增 <code>registry_version</code> 与 <code>reclaim_epoch</code>。
+        </li>
+        <li>
+          <strong><span class="step-num">04</span>代际号防串台</strong>
+          复用槽位时 <code>generation</code> 递增（绕回跳过 0）；生产者读到新 <code>reclaim_epoch</code> 清空 <code>LocalKeyCache</code>；仍在环里的旧代际样本被 <code>matches_sample</code> 拦截并计入 <code>dropped_observations</code>。
+        </li>
+      </ol>
+    </div>
+
+    <p class="sources">
+      <span class="sources-label">源码与决策核对：</span>
+      <a href="cpp/src/reporter.cpp">cpp/src/reporter.cpp</a>
+      <a href="cpp/src/observation_ingress.cpp">cpp/src/observation_ingress.cpp</a>
+      <a href="rust/src/reporter.rs">rust/src/reporter.rs</a>
+      <a href="rust/src/ingress.rs">rust/src/ingress.rs</a>
+      <a href="DECISIONS.md#d010-exclude-warm-up-from-partial-window-loss">D010</a>
+      <a href="README.md#window-and-aggregation-semantics">窗口与聚合契约</a>
+    </p>
   </section>
 
-  <section id="delivery">
-    <h2>Delivering and draining completed batches</h2>
-    <p>Rotation is the sole producer. A sender takes each completed batch and waits for its HTTP status. C++ uses libcurl and Rust uses reqwest with rustls.</p>
-    <figure><ol class="flow" aria-label="Delivery outcomes"><li><span>POST with stable flush ID</span></li><li><span>200 completes the batch</span></li></ol>
-    <figcaption>Network errors, 408, 429 and 5xx use exponential backoff, up to seven attempts. A permanent 4xx drops the batch and frees the sender for the next one.</figcaption></figure>
-    <figure><ol class="flow" aria-label="Shutdown path"><li><span>Stop admission</span></li><li><span>Finish rotation</span></li><li><span>End batch production</span></li><li><span>Drain queue and close transport</span></li></ol>
-    <figcaption>The queue can evict its oldest waiting batch. In-flight work counts toward pending rows and batches. The caller can inspect drop counts and the close result.</figcaption></figure>
-    <p class="sources"><a href="DECISIONS.md#d002-end-batch-production-by-closing-the-sender-queue">D002 · queue ownership</a> · <a href="cpp/src/sender.cpp">C++ sender</a> · <a href="cpp/src/http_writer.cpp">C++ HTTP writer</a> · <a href="README.md#stats-and-buffering">Buffering contract</a></p>
-    <h3>Rust thread and connection ownership</h3>
-    <figure><ol class="flow" aria-label="Rust delivery and shutdown"><li><span>Collector closes batch production</span></li><li><span>Private Tokio runtime drives request or retry</span></li><li><span>Close joins the sender and returns its result</span></li></ol>
-    <figcaption>The first close sets the drain deadline. A timeout interrupts the HTTP request or the retry wait and preserves outstanding batch and row counts. Once the sender receives HTTP 200, the batch counts as delivered even if shutdown interrupts the response body.</figcaption></figure>
-    <p class="sources"><a href="rust/src/reporter.rs">Lifecycle</a> · <a href="rust/src/sender.rs">Queue and cancellation</a> · <a href="rust/src/http_writer.rs">HTTP and TLS</a> · <a href="DECISIONS.md#d013-add-a-synchronous-rust-sdk-with-a-private-delivery-runtime">D013 · Rust SDK</a></p>
-    <h3>C++ thread and connection ownership</h3>
-    <figure><ol class="flow" aria-label="C++ handoff"><li><span>Rotation thread snapshots</span></li><li><span>Queue signals sender thread</span></li><li><span>libcurl polls for HTTP completion</span></li></ol>
-    <figcaption>Relative waits use a steady clock. Close wakes rotation. An expired drain budget wakes the sender's backoff and libcurl poll before the threads are joined. A synchronous OS resolver can delay the join during DNS lookup.</figcaption></figure>
-    <p class="sources"><a href="README.md#cpp">C++ API</a> · <a href="cpp/src/reporter.cpp">Thread lifecycle</a> · <a href="cpp/src/sender.cpp">Queue and retries</a> · <a href="cpp/src/http_writer.cpp">HTTP and cancellation</a></p>
+  <!-- ==================== DETAIL 3: DELIVERY, RETRY & SHUTDOWN ==================== -->
+  <section id="delivery-shutdown" class="arch-section">
+    <div class="section-head">
+      <h2>3. 单生产者投递重试、跨端去重与截止时间关闭协议</h2>
+      <span class="section-tag">跨边界一致性 / 优雅停机 / 取消传播 · D002 &amp; D006 &amp; D013</span>
+    </div>
+
+    <dl class="contract-strip">
+      <div class="contract-item">
+        <dt>队列与所有权（D002）</dt>
+        <dd>Collector 是批次队列唯一生产者；默认 <code>max_pending_batches=10</code> + 1 在途；满队列淘汰最旧待发批（<code>dropped_batches++</code>）。</dd>
+      </div>
+      <div class="contract-item">
+        <dt>重试与幂等去重</dt>
+        <dd>同一批次固定一个 UUIDv4 <code>flush_id</code>，共最多 7 次尝试（1 次首发 + 6 次指数退避 <code>1,2,4,8,16,30s + 0~20% jitter</code>）；非 200 且非 408/429/5xx 立即丢弃。</dd>
+      </div>
+      <div class="contract-item">
+        <dt>确认语义</dt>
+        <dd>收到 <code>HTTP 200</code> 响应头即视为服务端已落库或去重确认（即便关闭打断响应体读取仍算成功）；禁止自动重定向。</dd>
+      </div>
+      <div class="contract-item">
+        <dt>关闭顺序</dt>
+        <dd>首次 <code>Close(timeout)</code> 锁定排空预算（负值/<code>None</code> 无限等待）：停准入 → 补切已到期整分 → 关队列 → 排空或超时 <code>Abort</code> → join 两线程。</dd>
+      </div>
+    </dl>
+
+    <div class="diagram-card">
+      <div class="svg-scroll">
+        <svg class="arch-svg" viewBox="0 0 1140 536" role="img" aria-labelledby="seq-title seq-desc">
+          <title id="seq-title">批次投递重试、ClickHouse 去重与 Close 超时中止时序图</title>
+          <desc id="seq-desc">展示 Application、Collector 线程、Sender 线程、无状态 http-server 与 ClickHouse 之间的正常投递、同 flush_id 瞬时失败重试去重，以及 Close(timeout) 关闭顺序与超时唤醒中断过程。</desc>
+
+          <!-- Lifelines -->
+          <g id="seq-lifelines">
+            <rect class="node-box" x="24" y="14" width="156" height="40"/>
+            <text class="t-title" x="102" y="39" text-anchor="middle">Application</text>
+            <line x1="102" y1="54" x2="102" y2="520" stroke="var(--border-strong)" stroke-dasharray="4 4"/>
+
+            <rect class="node-box teal" x="220" y="14" width="176" height="40"/>
+            <text class="t-title" x="308" y="39" text-anchor="middle">Collector 线程</text>
+            <line x1="308" y1="54" x2="308" y2="520" stroke="var(--border-strong)" stroke-dasharray="4 4"/>
+
+            <rect class="node-box teal" x="454" y="14" width="192" height="40"/>
+            <text class="t-title" x="550" y="39" text-anchor="middle">Sender 线程 + 有界队列</text>
+            <line x1="550" y1="54" x2="550" y2="520" stroke="var(--border-strong)" stroke-dasharray="4 4"/>
+
+            <rect class="node-box blue" x="710" y="14" width="184" height="40"/>
+            <text class="t-title" x="802" y="39" text-anchor="middle">http-server（无状态）</text>
+            <line x1="802" y1="54" x2="802" y2="520" stroke="var(--border-strong)" stroke-dasharray="4 4"/>
+
+            <rect class="node-box" x="954" y="14" width="164" height="40"/>
+            <text class="t-title" x="1036" y="39" text-anchor="middle">ClickHouse</text>
+            <line x1="1036" y1="54" x2="1036" y2="520" stroke="var(--border-strong)" stroke-dasharray="4 4"/>
+          </g>
+
+          <!-- Phase A band: Steady Delivery & Idempotent Retry -->
+          <g id="seq-phase-delivery">
+            <rect class="band-rect band-2" x="16" y="68" width="1108" height="202" opacity="0.45"/>
+            <text class="t-badge t-teal" x="28" y="86">A. 整分投递与瞬时失败重试（同 flush_id 跨任意 http-server 副本幂等）</text>
+
+            <!-- 1. Enqueue -->
+            <path class="edge async" d="M308 106 L546 106" marker-end="url(#arr-amber)"/>
+            <text class="t-sub" x="427" y="100" text-anchor="middle">Enqueue(flush_id=U, sorted rows)</text>
+
+            <!-- 2. Attempt 1 -->
+            <path class="edge sync" d="M550 134 L798 134" marker-end="url(#arr-blue)"/>
+            <text class="t-sub" x="674" y="128" text-anchor="middle">POST /v1/metrics/batches (attempt 1, U)</text>
+
+            <path class="edge sync" d="M802 152 L1032 152" marker-end="url(#arr-blue)"/>
+            <text class="t-sub" x="917" y="146" text-anchor="middle">INSERT (token=U)</text>
+
+            <!-- 3. Transient Failure (e.g., 503 after commit or timeout) -->
+            <path class="edge danger" stroke-dasharray="5 3" d="M1036 174 L554 174" marker-end="url(#arr-amber)"/>
+            <text class="t-badge t-rose" x="795" y="168" text-anchor="middle">网络错 / 超时 / 408 / 429 / 5xx（例：写后丢回执）</text>
+
+            <!-- Backoff box -->
+            <rect class="pill-bg amber" x="424" y="186" width="252" height="24"/>
+            <text class="t-muted" x="550" y="202" text-anchor="middle">指数退避 1..30s + 0~20% jitter（共 ≤7 次尝试）</text>
+
+            <!-- 4. Retry with SAME flush_id -->
+            <path class="edge sync" d="M550 228 L798 228" marker-end="url(#arr-blue)"/>
+            <text class="t-sub" x="674" y="222" text-anchor="middle">重投同一 flush_id=U（可命中任意副本）</text>
+
+            <path class="edge sync" d="M802 244 L1032 244" marker-end="url(#arr-blue)"/>
+            <text class="t-sub" x="917" y="238" text-anchor="middle">INSERT (token=U) → 去重窗口拦截重复块</text>
+
+            <!-- 5. 200 OK -->
+            <path class="edge sync-hot" stroke-dasharray="5 3" d="M1036 262 L554 262" marker-end="url(#arr-teal)"/>
+            <text class="t-badge t-teal" x="795" y="257" text-anchor="middle">HTTP 200 响应头确认 → insert_successes++ · 清空 last_insert_error</text>
+          </g>
+
+          <!-- Phase B band: Ordered Shutdown & Drain Timeout -->
+          <g id="seq-phase-shutdown">
+            <rect class="band-rect band-3" x="16" y="284" width="1108" height="234" opacity="0.45"/>
+            <text class="t-badge t-blue" x="28" y="302">B. 有序停机与超时中断（Close(timeout) 遵守 D002 先停生产再排空）</text>
+
+            <!-- 1. Close -> Stop admission -->
+            <path class="edge sync" d="M102 322 L304 322" marker-end="url(#arr-blue)"/>
+            <text class="t-sub" x="203" y="316" text-anchor="middle">Close(timeout) → Stop()</text>
+
+            <!-- 2. Final boundary check + discard partial + CloseQueue -->
+            <rect class="pill-bg teal" x="190" y="334" width="236" height="34"/>
+            <text class="t-muted" x="308" y="349" text-anchor="middle">已过整分先做边界检查（补切或丢弃）</text>
+            <text class="t-muted" x="308" y="362" text-anchor="middle">Drain + Discard 末残窗（计 partial_drop）</text>
+
+            <path class="edge async" d="M308 394 L546 394" marker-end="url(#arr-amber)"/>
+            <text class="t-sub" x="427" y="387" text-anchor="middle">CloseQueue / close_queue（生产结束）</text>
+
+            <!-- 3. Sender drains queued batches -->
+            <path class="edge sync" d="M550 418 L798 418" marker-end="url(#arr-blue)"/>
+            <text class="t-sub" x="674" y="411" text-anchor="middle">排空剩余已入队批次（受 timeout 约束）</text>
+
+            <!-- 4. Timeout Abort branch -->
+            <rect class="node-box rose dashed" x="44" y="432" width="844" height="74"/>
+            <text class="t-badge t-rose" x="58" y="450">分支：若排空预算到期（timeout 耗尽）</text>
+            <path class="edge danger" d="M102 475 L546 475" marker-end="url(#arr-amber)"/>
+            <text class="t-sub" x="324" y="469" text-anchor="middle">SenderCore::Abort / Sender::abort → 唤醒退避并取消在途请求</text>
+            <text class="t-muted" x="562" y="479">C++: curl_multi_wakeup() · Rust: Abort Notify + tokio::select!</text>
+            <text class="t-muted" x="58" y="497">join 两线程并释放传输句柄；保留 pending_batches/rows 计数，Close 返回超时与未发送批次数错误（重复调用返回同一结果）</text>
+          </g>
+        </svg>
+      </div>
+    </div>
+
+    <div class="two-col">
+      <div class="flow-lane" style="margin-bottom: 0;">
+        <div class="flow-lane-head">
+          <h3><span class="method-pill teal">C++ 传输层</span> libcurl multi + 进程级清理</h3>
+        </div>
+        <ul style="margin: 0; padding-left: 18px; font-size: 0.85rem; color: var(--ink-soft);">
+          <li>独立 <code>sender_thread</code> 持有单个 <code>CURLM</code> 与 <code>CURL</code> 句柄，启用 <code>CURLOPT_NOSIGNAL</code>、TLS ≥ 1.2，禁用重定向。</li>
+          <li>使用 <code>curl_multi_poll</code> 阻塞等待，超时取消通过跨线程 <code>curl_multi_wakeup</code> 立即打断；单调时钟控制退避睡眠。</li>
+          <li><code>CurlRuntime</code> 用 POSIX 互斥锁与 <code>atexit</code> 维护全局引用计数，确保静态生命周期 <code>Reporter</code> 析构安全。</li>
+          <li><strong>已知边界：</strong>若底层 libcurl 使用同步 OS DNS 解析器，阻塞在 DNS 解析中的请求会延迟 <code>Close</code> 的线程 join。</li>
+        </ul>
+      </div>
+
+      <div class="flow-lane" style="margin-bottom: 0;">
+        <div class="flow-lane-head">
+          <h3><span class="method-pill teal">Rust 传输层</span> 私有 Tokio + reqwest/rustls</h3>
+        </div>
+        <ul style="margin: 0; padding-left: 18px; font-size: 0.85rem; color: var(--ink-soft);">
+          <li><code>report-api-sender</code> 线程独占私有单线程 Tokio runtime，不依赖调用方异步执行器（同步/异步调用方 API 相同）。</li>
+          <li>显式锁定 <code>use_rustls_tls()</code> + 系统根证书 + TLS ≥ 1.2 + 禁用 reqwest 内置重试与重定向，避免 Cargo feature 合并改变 TLS 后端。</li>
+          <li>回环地址强制直连；自定义 <code>NO_PROXY</code> 域名/端口匹配；构造期拒绝带 zone 的 IPv6（如 <code>[fe80::1%25eth0]</code>，D013 延期项）。</li>
+          <li>退出时调 <code>runtime.shutdown_background()</code>，已发起的阻塞 OS DNS 任务不卡住 <code>Close</code>。</li>
+        </ul>
+      </div>
+    </div>
+
+    <p class="sources">
+      <span class="sources-label">源码与决策核对：</span>
+      <a href="cpp/src/sender.cpp">cpp/src/sender.cpp</a>
+      <a href="cpp/src/http_writer.cpp">cpp/src/http_writer.cpp</a>
+      <a href="cpp/src/reporter.cpp">cpp/src/reporter.cpp</a>
+      <a href="rust/src/sender.rs">rust/src/sender.rs</a>
+      <a href="rust/src/http_writer.rs">rust/src/http_writer.rs</a>
+      <a href="rust/src/reporter.rs">rust/src/reporter.rs</a>
+      <a href="DECISIONS.md#d002-end-batch-production-by-closing-the-sender-queue">D002</a>
+      <a href="DECISIONS.md#d006-serve-completed-batches-and-read-only-queries-over-http">D006</a>
+      <a href="DECISIONS.md#d013-add-a-synchronous-rust-sdk-with-a-private-delivery-runtime">D013</a>
+      <a href="README.md#stats-and-buffering">缓冲与重试契约</a>
+    </p>
   </section>
 
-  <section id="ingest">
-    <h2>Writing a completed batch</h2>
-    <p>SDK senders call <code>POST /v1/metrics/batches</code> with one flush ID, process metadata and rows. The HTTP service owns the Native write pool and the table's 19 input columns.</p>
-    <figure><ol class="flow" aria-label="Synchronous insert"><li><span>Check bearer, body and rows</span></li><li><span>Pad five tags</span></li><li><span>Native INSERT with deduplication token</span></li><li><span>200 and accepted_rows</span></li></ol>
-    <figcaption>Any replica can handle a replay. ClickHouse owns the deduplication window. A failed or timed-out store call returns 503 or 504 to the sender.</figcaption></figure>
-    <p>Ingestion rejects <code>timestamp_ms_utc</code> values beyond <code>9223372036854</code> (2262-04-11) with HTTP 400 so upstream <code>ch-go</code> cannot wrap timestamps across its <code>int64</code> nanosecond range.</p>
-    <p class="sources"><a href="http-server/handler.go">HTTP contract</a> · <a href="http-server/clickhouse.go">Store and write pool</a> · <a href="init.sql">Table and deduplication window</a> · <a href="DECISIONS.md#d008-bound-ingestion-timestamps-instead-of-vendoring-ch-go">D008 · timestamp bound</a></p>
+  <!-- ==================== DETAIL 4: HTTP SERVICE & READ-ONLY BOUNDARY ==================== -->
+  <section id="http-query-boundary" class="arch-section">
+    <div class="section-head">
+      <h2>4. 无状态 HTTP 写入、只读 SQL 防护与 Grafana 直连边界</h2>
+      <span class="section-tag">输入防护 / 只读隔离 / 双连接池 · D006 &amp; D008 &amp; D009</span>
+    </div>
+
+    <dl class="contract-strip">
+      <div class="contract-item">
+        <dt>服务定位</dt>
+        <dd><code>http-server</code>（Go 1.25）完全无状态，可水平多副本部署；仅持有 ClickHouse Native 连接池与进程优雅停机（<code>SHUTDOWN_TIMEOUT=10s</code>）。</dd>
+      </div>
+      <div class="contract-item">
+        <dt>鉴权与安全条件</dt>
+        <dd><code>HTTP_AUTH_TOKEN</code> 非空时，两 POST 路由以恒定时间校验 <code>Authorization: Bearer</code>；生产需在入口层终止 HTTPS。</dd>
+      </div>
+      <div class="contract-item">
+        <dt>时间戳溢出防护（D008）</dt>
+        <dd>写入口拒绝 <code>timestamp_ms_utc &gt; 9223372036854</code>（<code>2262-04-11</code>），防止上游 <code>ch-go</code> <code>int64</code> 纳秒回绕成过去时间被 TTL 清理。</dd>
+      </div>
+      <div class="contract-item">
+        <dt>双只读查询面</dt>
+        <dd>HTTP <code>/v1/query</code> 使用 <code>sql_guard</code> + <code>readonly=1</code> + 可选独立读池；Grafana 通过 <code>grafana_reader</code> 直连 ClickHouse。</dd>
+      </div>
+    </dl>
+
+    <!-- Lane 1: Ingestion -->
+    <div class="flow-lane">
+      <div class="flow-lane-head">
+        <h3><span class="method-pill">POST /v1/metrics/batches</span> 同步幂等写入链路</h3>
+        <span style="font-size: 0.8rem; color: var(--muted);">默认体限 16 MiB · 行限 10,000 · 写超时 5s</span>
+      </div>
+      <ol class="steps-row">
+        <li>
+          <strong><span class="step-num">01</span>协议与鉴权校验</strong>
+          校验 <code>POST</code>（405）、可选 Bearer 恒定时间比对（401）、<code>application/json</code>（415）、<code>MaxBytesReader</code> 体限（413）。
+        </li>
+        <li>
+          <strong><span class="step-num">02</span>严格 UTF-8 与代理对扫描</strong>
+          <code>validJSONText</code> 拒绝无效 UTF-8 及孤立 UTF-16 <code>\uD800–\uDFFF</code>，避免 <code>encoding/json</code> 替换成 <code>U+FFFD</code> 造成指标名/令牌碰撞；拒绝多 JSON 对象（400）。
+        </li>
+        <li>
+          <strong><span class="step-num">03</span>全行原子校验（D008）</strong>
+          要求非空 <code>flush_id</code>、<code>namespace</code>、<code>service_name</code>、<code>metric_name</code>，<code>≤5</code> 非 null 标签、<code>count&gt;0</code>、非负整数、<code>max≥min</code>、<code>timestamp_ms_utc ≤ 9223372036854</code>；任一行非法整批拒收（400）。
+        </li>
+        <li>
+          <strong><span class="step-num">04</span>Native 19 列去重写入</strong>
+          补齐 5 个位置标签，在写池以 <code>insert_deduplicate=1</code> 与 <code>insert_deduplication_token=flush_id</code> 执行 LZ4 Native <code>PrepareBatch</code>；成功或去重回放均返 <code>200 {"accepted_rows": N}</code>。
+        </li>
+      </ol>
+    </div>
+
+    <!-- Lane 2: Query -->
+    <div class="flow-lane">
+      <div class="flow-lane-head">
+        <h3><span class="method-pill">POST /v1/query</span> 受控只读 SQL 执行链路</h3>
+        <span style="font-size: 0.8rem; color: var(--muted);">固定体限 1 MiB · 行限 10,000 · 读超时 15s</span>
+      </div>
+      <ol class="steps-row">
+        <li>
+          <strong><span class="step-num">01</span>词法级只读语句守卫</strong>
+          <code>readOnlyStatement</code>（<code>sql_guard.go</code>）跳过空白、行注释（<code>--</code>/<code>#</code>）与嵌套块注释（<code>/* */</code>）；首词限定 <code>SELECT / WITH / SHOW / DESCRIBE / DESC / EXISTS / EXPLAIN</code>；仅允许单条语句。
+        </li>
+        <li>
+          <strong><span class="step-num">02</span>占位符重写与参数分离</strong>
+          跳过引号字符串、<code>$tag$</code> heredoc 与 <code>@@</code> 系统变量，仅将非引号 <code>@name</code> 重写为 <code>{name:Type}</code>（支持 <code>String/Int64/Float64/Bool</code>）；字符串经 Native 转义后由 <code>clickhouse.Named</code> 独立传参。
+        </li>
+        <li>
+          <strong><span class="step-num">03</span>ClickHouse 强只读执行</strong>
+          路由至可选 <code>CLICKHOUSE_READ_USER</code> 独立池（未配则复用写池），每次查询注入 <code>readonly=1</code>、<code>max_result_rows</code>、<code>result_overflow_mode='throw'</code>、<code>max_execution_time</code>。
+        </li>
+        <li>
+          <strong><span class="step-num">04</span>类型映射与原子编码</strong>
+          时间戳转 UTC RFC3339Nano，<code>NaN/Inf/NULL</code> 转 JSON <code>null</code>；先完整 <code>json.Marshal</code> 成功后才写 <code>HTTP 200</code>，防止编码失败输出半截 200 响应。
+        </li>
+      </ol>
+    </div>
+
+    <!-- Lane 3: Grafana Direct -->
+    <div class="flow-lane">
+      <div class="flow-lane-head">
+        <h3><span class="method-pill purple">Grafana 直连</span> 共享看板配置与防转义筛选（D009）</h3>
+        <span style="font-size: 0.8rem; color: var(--muted);">Native TCP clickhouse:9000 · grafana_reader · 刷新 10s</span>
+      </div>
+      <ol class="steps-row">
+        <li>
+          <strong><span class="step-num">01</span>只读账号隔离</strong>
+          ClickHouse 初始化脚本 <code>grafana/clickhouse-reader.sql</code> 创建 <code>grafana_reader</code>，绑定 <code>readonly=1</code> 配置并仅授予 <code>SELECT ON metrics.*</code>。
+        </li>
+        <li>
+          <strong><span class="step-num">02</span>双栈共享单一定义</strong>
+          主栈（<code>compose.yaml :3000</code>）与压测演示栈（<code>test/compose.yaml :3001</code>）只读挂载同一 <code>report-api.json</code>，各用独立数据库与 Grafana 持久化卷。
+        </li>
+        <li>
+          <strong><span class="step-num">03</span>五级联十六进制筛选</strong>
+          <code>namespace → service_name → metric_name → env → host</code> 下拉选项保留原始显示名，但值编码为 UTF-8 十六进制，查询端解码比对，规避 <code>__all__</code> 哨兵碰撞与反斜杠 SQL 转义漏洞。
+        </li>
+        <li>
+          <strong><span class="step-num">04</span>四面板统计语义</strong>
+          展示 <code>Average latency</code>、<code>QPS</code>（名义 60s 分母）、<code>Latency curves</code>（实例百分位算术均值）与 <code>Failure QPS</code>（<code>tag1='fail'</code> 按 <code>tag2</code> 分组）。
+        </li>
+      </ol>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>HTTP 状态码</th>
+            <th>触发条件（<code>http-server/handler.go</code> &amp; <code>clickhouse.go</code>）</th>
+            <th>SDK Sender 处置</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>200 OK</code></td>
+            <td>写入成功或 ClickHouse 去重回放命中；查询完成并编码成功；探针正常。</td>
+            <td>确认批次完成，清空 <code>last_insert_error</code>。</td>
+          </tr>
+          <tr>
+            <td><code>400 / 401 / 405 / 413 / 415</code><br>（及其他非 200 / 非重试状态）</td>
+            <td>非法 JSON/代理对/行数据/超 2262 时间戳/非法 SQL/结果超行（CH 158, 396）；Bearer 错误；方法/体限/媒体类型不符；SDK 侧亦将 3xx 及非 200 的 2xx 视为不可重试。</td>
+            <td><strong>永久拒绝：</strong>立即丢弃该批（<code>dropped_batches++</code>），继续下一批。</td>
+          </tr>
+          <tr>
+            <td><code>503 Service Unavailable</code></td>
+            <td>ClickHouse 连接/存储/容量/认证异常（CH 76, 202, 210, 241, 242, 252, 279, 516）、<code>/readyz</code> Ping 失败、写库非超时异常或 <code>reply()</code> 响应编码失败。</td>
+            <td><strong>可重试：</strong>保留原 <code>flush_id</code> 指数退避，共最多 7 次尝试（含 6 次重试）。</td>
+          </tr>
+          <tr>
+            <td><code>504 Gateway Timeout</code></td>
+            <td>上下文超时、网络超时或 ClickHouse <code>TIMEOUT_EXCEEDED (159)</code> / <code>SOCKET_TIMEOUT (209)</code>。</td>
+            <td><strong>可重试：</strong>保留原 <code>flush_id</code> 指数退避，共最多 7 次尝试（含 6 次重试）。</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="callout info">
+      <strong>上游 <code>ch-go</code> 查询日期边界说明（D008）：</strong><code>POST /v1/query</code> 直接读取 <code>DateTime64</code> 列时沿用上游 <code>ch-go v0.74.0</code> 的 <code>1677–2262</code> 范围；如需查询超出该范围的日期，应在 SQL 中投影整数毫秒（如 <code>toUnixTimestamp64Milli(timestamp)</code>）。
+    </div>
+
+    <p class="sources">
+      <span class="sources-label">源码与决策核对：</span>
+      <a href="http-server/handler.go">http-server/handler.go</a>
+      <a href="http-server/sql_guard.go">http-server/sql_guard.go</a>
+      <a href="http-server/clickhouse.go">http-server/clickhouse.go</a>
+      <a href="http-server/cmd/http-server/main.go">http-server/cmd/http-server/main.go</a>
+      <a href="init.sql">init.sql</a>
+      <a href="grafana/clickhouse-reader.sql">grafana/clickhouse-reader.sql</a>
+      <a href="grafana/dashboards/report-api.json">grafana/dashboards/report-api.json</a>
+      <a href="grafana/provisioning/datasources/clickhouse.yaml">grafana/provisioning/datasources/clickhouse.yaml</a>
+      <a href="grafana.sql">grafana.sql</a>
+      <a href="DECISIONS.md#d008-bound-ingestion-timestamps-instead-of-vendoring-ch-go">D008</a>
+      <a href="DECISIONS.md#d009-share-the-provisioned-grafana-dashboard-across-local-stacks">D009</a>
+    </p>
   </section>
 
-  <section id="query">
-    <h2>Reading stored metrics</h2>
-    <p>SQL clients send a single statement and optional scalar parameters to <code>POST /v1/query</code>. In both local stacks, Grafana's five cascading filters and four panels query the metrics table directly as <code>grafana_reader</code> with <code>readonly=1</code>. Both stacks load the same dashboard file. Each keeps saved dashboard copies in its own Grafana volume.</p>
-    <figure><ol class="flow" aria-label="Read-only execution"><li><span>Check bearer and 1 MiB body</span></li><li><span>Check statement and bind @names</span></li><li><span>Execute with readonly=1 and limits</span></li><li><span>Return typed columns and rows</span></li></ol>
-    <figcaption>A configured read account has its own Native pool. Otherwise the service applies the same read-only settings on the primary pool. Timeouts and row limits bound queries. <code>GET /readyz</code> checks every configured pool. <code>GET /healthz</code> reports process liveness.</figcaption></figure>
-    <p class="sources"><a href="http-server/sql_guard.go">SQL scanner</a> · <a href="http-server/clickhouse.go">Query execution</a> · <a href="http-server/cmd/http-server/main.go">Configuration and shutdown</a> · <a href="http-server/clickhouse_integration_test.go">Real database cases</a> · <a href="grafana/dashboards/report-api.json">Shared dashboard SQL</a> · <a href="grafana/clickhouse-reader.sql">Reader permissions</a> · <a href="compose.yaml">Root stack</a> · <a href="test/compose.yaml">Traffic demo</a> · <a href="DECISIONS.md#d006-serve-completed-batches-and-read-only-queries-over-http">D006 · service boundary</a></p>
+  <!-- ==================== DETAIL 5: RUNTIME DEPENDENCIES & EVIDENCE BOUNDARY ==================== -->
+  <section id="runtime-deps" class="arch-section">
+    <div class="section-head">
+      <h2>5. 全量运行时依赖、配置条件与证据边界</h2>
+      <span class="section-tag">Runtime Dependencies &amp; Evidence Scope</span>
+    </div>
+
+    <div class="table-wrap" style="margin-top: 0;">
+      <table>
+        <thead>
+          <tr>
+            <th>调用方 → 依赖 / 接口</th>
+            <th>协议与路径 / 端口</th>
+            <th>启用条件与关键配置默认值</th>
+            <th>故障影响与降级行为</th>
+            <th>可核对入口</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>C++ / Rust SDK → http-server</strong></td>
+            <td><code>POST /v1/metrics/batches</code><br>HTTP(S) JSON（默认 <code>:8080</code>，本地 <code>:18080</code> / <code>:18180</code>）</td>
+            <td>必选写入通道；<code>HTTP_AUTH_TOKEN</code> 非空时启用 Bearer；拨号/请求超时默认各 <code>5s</code>；<code>MAX_BODY_BYTES=16 MiB</code>、<code>MAX_BATCH_ROWS=10000</code>。</td>
+            <td>不可达或 408/429/5xx 触发退避重试（共 ≤7 次尝试，含 6 次退避）；热线程不阻塞；积压满队列或永久拒收丢批形成空洞。</td>
+            <td><a href="http-server/handler.go">handler.go</a> · <a href="cpp/src/http_writer.cpp">http_writer.cpp</a> · <a href="rust/src/http_writer.rs">http_writer.rs</a></td>
+          </tr>
+          <tr>
+            <td><strong>SQL 客户端 → http-server</strong></td>
+            <td><code>POST /v1/query</code><br>HTTP(S) JSON（体限 <code>1 MiB</code>）</td>
+            <td>按需调用；共用可选 <code>HTTP_AUTH_TOKEN</code>；默认 <code>MAX_QUERY_ROWS=10000</code>、<code>CLICKHOUSE_READ_TIMEOUT=15s</code>。</td>
+            <td>调用方同步收到 <code>400/401/503/504</code>；服务或 DB 宕机直接失败。</td>
+            <td><a href="http-server/handler.go">handler.go</a> · <a href="http-server/sql_guard.go">sql_guard.go</a></td>
+          </tr>
+          <tr>
+            <td><strong>编排探针 → http-server</strong></td>
+            <td><code>GET /healthz</code><br><code>GET /readyz</code></td>
+            <td>始终启用，不校验 Bearer；<code>/readyz</code> 以 <code>2s</code> 超时 Ping 写池及可选读池。</td>
+            <td>DB 不可达时 <code>/readyz</code> 返回 <code>503</code>，<code>/healthz</code> 仍返回 <code>200</code>。</td>
+            <td><a href="http-server/handler.go">handler.go</a> · <a href="compose.yaml">compose.yaml</a></td>
+          </tr>
+          <tr>
+            <td><strong>http-server → ClickHouse 写池</strong></td>
+            <td>Native TCP <code>CLICKHOUSE_ADDR</code>（必填，无代码默认值；Compose 设为 <code>clickhouse:9000</code>，LZ4）</td>
+            <td>必选；<code>CLICKHOUSE_USER</code>/<code>PASSWORD</code>；<code>CLICKHOUSE_SECURE=true</code> 开启 TLS ≥ 1.2；<code>MaxOpenConns=16</code>、<code>Dial/WriteTimeout=5s</code>。</td>
+            <td>超时返回 <code>504</code>，其余写入错返回 <code>503</code>（全部交由 SDK 重试，靠 <code>flush_id</code> 去重）。</td>
+            <td><a href="http-server/clickhouse.go">clickhouse.go</a> · <a href="http-server/cmd/http-server/main.go">main.go</a></td>
+          </tr>
+          <tr>
+            <td><strong>http-server → ClickHouse 读池</strong></td>
+            <td>Native TCP <code>CLICKHOUSE_ADDR</code>（LZ4）</td>
+            <td><strong>条件启用：</strong>仅设置 <code>CLICKHOUSE_READ_USER</code> 时独立建池（单设密码报错）；未配置则复用写池，均强制每查询 <code>readonly=1</code>。</td>
+            <td>独立账号可收紧可见表/库权限；<code>/readyz</code> 同步检查其连通性。</td>
+            <td><a href="http-server/clickhouse.go">clickhouse.go</a> · <a href="README.md#service-configuration">配置表</a></td>
+          </tr>
+          <tr>
+            <td><strong>Grafana → ClickHouse</strong></td>
+            <td>Native TCP <code>clickhouse:9000</code>（<code>grafana-clickhouse-datasource@4.20.0</code>）</td>
+            <td><strong>本地编排可选：</strong>由 <code>compose.yaml</code>（<code>:3000</code>）与 <code>test/compose.yaml</code>（<code>:3001</code>）启用；账号 <code>grafana_reader</code>，<code>queryTimeout=30s</code>。</td>
+            <td>不依赖 <code>http-server</code>；DB 宕机或未执行 <code>clickhouse-reader.sql</code> 时看板报错。</td>
+            <td><a href="grafana/provisioning/datasources/clickhouse.yaml">datasource</a> · <a href="grafana/clickhouse-reader.sql">reader SQL</a></td>
+          </tr>
+          <tr>
+            <td><strong>C++ SDK 进程内运行依赖</strong></td>
+            <td><code>libcurl ≥ 7.68</code> · <code>hdrhistogram_c</code> · <code>pthreads</code> · <code>/dev/urandom</code></td>
+            <td>启动读 <code>gethostname</code> + <code>APP_ENV</code>；<code>lock_ring_memory=true</code> 调 <code>mlock/munlock</code>（<code>RLIMIT_MEMLOCK</code> 不足时 <code>CreateThreadRecorder</code> 显式报错）。</td>
+            <td><code>/dev/urandom</code> 读取失败中止 Collector 线程并传播关闭错误；主机名失败降级为空字符串。</td>
+            <td><a href="cpp/CMakeLists.txt">CMakeLists.txt</a> · <a href="cpp/src/reporter.cpp">reporter.cpp</a></td>
+          </tr>
+          <tr>
+            <td><strong>Rust SDK 进程内运行依赖</strong></td>
+            <td><code>tokio</code> (current-thread) · <code>reqwest 0.12</code> (<code>rustls</code> native roots) · <code>hdrhistogram 7</code></td>
+            <td><code>#![forbid(unsafe_code)]</code>；启动读 <code>hostname</code> + <code>APP_ENV</code>（非 UTF-8 <code>APP_ENV</code> 构造报错）；<code>worker_thread_init</code> 可选绑核。</td>
+            <td>主机名失败降级为空串；构造期发送线程启动失败同步返回 <code>Err</code> 并清理线程。</td>
+            <td><a href="rust/Cargo.toml">Cargo.toml</a> · <a href="rust/src/reporter.rs">reporter.rs</a></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="callout">
+      <strong>证据范围与部署缺口说明：</strong>
+      本图中的逻辑分层、协议字段、状态机、并发内存序、重试退避与错误码映射均直接核对自仓库当前源码与 <code>DECISIONS.md</code>；端口映射（<code>:18080/:18180</code>、<code>:19000/:19100</code>、<code>:3000/:3001</code>）与 ClickHouse <code>26.7.5.10</code> / Grafana <code>13.2.0</code> 容器拓扑核对自本地编排文件 <a href="compose.yaml">compose.yaml</a> 与 <a href="test/compose.yaml">test/compose.yaml</a>。
+      仓库内<strong>不含</strong>生产环境部署清单，因此线上实际副本数、HTTPS 入口网关位置、ClickHouse 集群/副本形态（<code>non_replicated_deduplication_window</code> 针对单机 <code>MergeTree</code>）、<code>HTTP_AUTH_TOKEN</code> / <code>CLICKHOUSE_READ_USER</code> / <code>CLICKHOUSE_SECURE</code> 实际启用状态以及 Linux 核隔离（<code>isolcpus</code>/<code>nohz_full</code>）需结合目标部署配置与运行证据确认。
+    </div>
+
+    <p class="sources">
+      <span class="sources-label">运维与验证文档：</span>
+      <a href="README.md">README.md</a>
+      <a href="DECISIONS.md">DECISIONS.md</a>
+      <a href="compose.base.yaml">compose.base.yaml</a>
+      <a href="compose.yaml">compose.yaml</a>
+      <a href="test/compose.yaml">test/compose.yaml</a>
+      <a href="test/README.md">test/README.md</a>
+      <a href="test/test_grafana_filters.py">test/test_grafana_filters.py</a>
+      <a href="test/load-test-report-2026-12-29.md">2026-12-29 压测报告</a>
+    </p>
   </section>
+
+  <footer class="page-foot">
+    <span>Report API Architecture · 单文件零外网依赖 HTML</span>
+    <span><a href="AGENTS.md">AGENTS.md 架构总览</a> · <a href="README.md">公开契约</a> · <a href="DECISIONS.md">决策记录</a></span>
+  </footer>
 </main>
+
+<script>
+(() => {
+  // 1. Theme toggle (system -> dark -> light)
+  const root = document.documentElement;
+  const themeBtn = document.getElementById('themeToggle');
+  const themeLabel = document.getElementById('themeLabel');
+  const themeIcon = document.getElementById('themeIcon');
+  const modes = ['auto', 'dark', 'light'];
+  let modeIdx = 0;
+
+  function applyTheme(mode) {
+    if (mode === 'auto') {
+      root.removeAttribute('data-theme');
+      themeLabel.textContent = '跟随系统';
+      themeIcon.textContent = '◐';
+    } else if (mode === 'dark') {
+      root.setAttribute('data-theme', 'dark');
+      themeLabel.textContent = '深色主题';
+      themeIcon.textContent = '☾';
+    } else {
+      root.setAttribute('data-theme', 'light');
+      themeLabel.textContent = '浅色主题';
+      themeIcon.textContent = '☀';
+    }
+  }
+  themeBtn.addEventListener('click', () => {
+    modeIdx = (modeIdx + 1) % modes.length;
+    applyTheme(modes[modeIdx]);
+  });
+
+  // 2. Overview path lens filter
+  const overviewSvg = document.getElementById('overviewSvg');
+  const lensBanner = document.getElementById('lensBanner');
+  const lensBtns = document.querySelectorAll('.lens-btn');
+  const ovItems = overviewSvg.querySelectorAll('.ov-item');
+
+  const lensCopy = {
+    all: {
+      warn: false,
+      html: '<strong>全局边界：</strong>业务热线程仅写本线程 SPSC 环，<strong>不等待</strong>聚合、HTTP 或 ClickHouse；点击图中任意模块节点可跳转至内部机制详图。'
+    },
+    write: {
+      warn: false,
+      html: '<strong>写入主链路：</strong>业务线程 <code>Record/Report</code> 入环即返回（不等待下游）；Collector 每 500 µs 批量排空并在 UTC 整分异步交接给 Sender；Sender 同步等待 <code>POST /v1/metrics/batches</code> 写入 ClickHouse 并返回 HTTP 200。'
+    },
+    query: {
+      warn: false,
+      html: '<strong>HTTP 只读查询：</strong>SQL 客户端同步等待 <code>POST /v1/query</code>；经过 <code>sql_guard</code> 单语句白名单与 <code>@name</code> 参数分离后，在可选独立读池（或复用写池）强制 <code>readonly=1</code>、限 10,000 行、超时 15s 执行。'
+    },
+    grafana: {
+      warn: false,
+      html: '<strong>Grafana 直连旁路：</strong>通过 <code>grafana_reader</code>（<code>readonly=1</code>）直连 ClickHouse Native TCP <code>:9000</code>，完全绕过 <code>http-server</code>；两个本地 Compose 栈共享同一看板定义文件。'
+    },
+    fault: {
+      warn: true,
+      html: '<strong>故障与降级视角：</strong><code>http-server</code> 宕机不影响业务热路径与 Grafana 读历史，但新数据积压滞后；环满丢新样本，队列淘汰 / 永久拒收 / 7 次尝试耗尽 / Close 超时会造成永久分钟空洞。'
+    }
+  };
+
+  lensBtns.forEach(btn => {
+    btn.addEventListener('click', () => {
+      const lens = btn.dataset.lens;
+      lensBtns.forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      overviewSvg.classList.toggle('show-faults', lens === 'fault');
+      ovItems.forEach(el => {
+        if (lens === 'all' || lens === 'fault') {
+          el.classList.remove('dimmed');
+        } else {
+          const groups = (el.dataset.groups || '').split(' ');
+          el.classList.toggle('dimmed', !groups.includes(lens));
+        }
+      });
+      const copy = lensCopy[lens] || lensCopy.all;
+      lensBanner.className = copy.warn ? 'lens-banner warn' : 'lens-banner';
+      lensBanner.innerHTML = copy.html;
+    });
+  });
+
+  // 3. Interactive Lifecycle Phase Inspector
+  const phaseData = {
+    warming: [
+      ['Drain() 行为', '排空每条 SPSC 环中的样本并直接静默丢弃（不创建 HDR 直方图，也不增加丢失计数）。'],
+      ['边界事件处理', '首个整分正常到达时切入 <code>Recording</code> 并以该整分作为窗口时间戳（无历史数据可发）；若预热期间错过整分则保持 <code>Warming</code>。'],
+      ['计数语义（D010）', '合法调用既不计入 <code>accepted_observations</code> 也不计入 <code>dropped_partial_window_observations</code>，避免健康启动期误报百万级丢弃。']
+    ],
+    recording: [
+      ['Drain() 行为', '按 <code>series_id</code> 与 <code>generation</code> 校验后 O(1) 写入 <code>Collector</code> 活动窗口与 HDR 直方图；过期动态代际样本计入 <code>dropped_observations</code>。'],
+      ['边界事件处理', '正常整分：先 <code>Drain()</code> → <code>Rotate()</code> 计算 p50/p99/p995 并按键排序 → 非空批次分配 UUIDv4 入队 → 触发动态 ID 两轮不活跃回收。'],
+      ['错过整分保护', '若调度延迟导致 <code>observed ≥ boundary + 60s</code>，调用 <code>Discard()</code> 将整窗样本数计入 <code>dropped_partial_window_observations</code> 并切入 <code>Recovering</code>。']
+    ],
+    recovering: [
+      ['Drain() 行为', '持续排空各线程 SPSC 环防止队列阻塞，所有排空出的样本数统一累加进 <code>dropped_partial_window_observations</code>。'],
+      ['边界事件处理', '等待下一个正常 UTC 整分到达后切回 <code>Recording</code> 并开启干净新窗（此次切换因 <code>was_recording=false</code> 不执行动态 ID 回收）。'],
+      ['连续错过整分', '若再次错过整分则维持 <code>Recovering</code>，继续丢弃未对齐的样本直至恢复整分对齐。']
+    ],
+    stopped: [
+      ['关闭触发顺序', '<code>Close()</code> 设 <code>closed=true</code> 唤醒 Collector：若 <code>observed ≥ boundary</code> 执行标准边界检查（正常整分补切入队，跨整分则丢弃），随后执行最终 <code>Drain()</code>。'],
+      ['末残窗处理', '将尚未到整分的活动窗口 <code>Discard()</code>（若来自 <code>Recording</code> 则其样本计入 <code>dropped_partial_window_observations</code>），切入 <code>Stopped</code>。'],
+      ['结束生产（D002）', '调用 <code>SenderCore::CloseQueue</code> / <code>Sender::close_queue</code> 通知发送线程不再有新批次；Sender 继续排空已入队批次，直至完成或 <code>Close(timeout)</code> 到期触发 <code>Abort</code> / <code>abort</code>。']
+    ]
+  };
+
+  const phaseTabs = document.querySelectorAll('.phase-tab');
+  const stateNodes = document.querySelectorAll('.state-node');
+  const phaseDetail = document.getElementById('phaseDetail');
+
+  function selectPhase(phase) {
+    phaseTabs.forEach(t => t.setAttribute('aria-selected', String(t.dataset.phase === phase)));
+    stateNodes.forEach(n => n.classList.toggle('selected', n.dataset.phase === phase));
+    const items = phaseData[phase] || phaseData.warming;
+    phaseDetail.innerHTML = items.map(([k, v]) => `<div><strong>${k}</strong>${v}</div>`).join('');
+  }
+
+  phaseTabs.forEach(t => t.addEventListener('click', () => selectPhase(t.dataset.phase)));
+  stateNodes.forEach(n => {
+    n.addEventListener('click', () => selectPhase(n.dataset.phase));
+    n.addEventListener('keydown', e => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        selectPhase(n.dataset.phase);
+      }
+    });
+  });
+
+  // 4. Active section tracking in sticky top nav
+  const navLinks = Array.from(document.querySelectorAll('.topnav a'));
+  const sections = navLinks.map(a => document.querySelector(a.getAttribute('href'))).filter(Boolean);
+  if ('IntersectionObserver' in window) {
+    const io = new IntersectionObserver(entries => {
+      const visible = entries.filter(e => e.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+      if (!visible.length) return;
+      const id = '#' + visible[0].target.id;
+      navLinks.forEach(a => a.classList.toggle('active', a.getAttribute('href') === id));
+    }, { rootMargin: '-20% 0px -65% 0px', threshold: 0 });
+    sections.forEach(s => io.observe(s));
+  }
+})();
+</script>
+</body>
 </html>
