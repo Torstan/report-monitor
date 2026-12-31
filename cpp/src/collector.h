@@ -3,51 +3,47 @@
 #include "accumulator.h"
 #include "observation_ingress.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace report_api::detail {
 
-inline constexpr int64_t kMinuteMs = 60'000;
-inline constexpr int64_t kMaxEarlySlewMs = 1'000;
-
-struct NextBoundary {
-    int64_t boundary_ms;
-    int64_t wait_ms;
+struct DeadlineResult {
+    std::vector<MetricRow> rows;
+    std::chrono::milliseconds next_wait{0};
 };
 
-int64_t NextMinuteMs(int64_t now_ms) noexcept;
-NextBoundary NextBoundaryAfter(int64_t boundary_ms, int64_t observed_ms) noexcept;
-
 // Single-consumer collector owning per-series mirror metadata, active UTC window
-// accumulators, quota accounting, phase state machine, and dynamic ID reclamation.
+// accumulators, quota accounting, phase state machine, UTC minute boundary progression,
+// and dynamic ID reclamation.
 // Cold SeriesKey storage is kept in a separate SoA vector to preserve L1 density in Drain().
 class Collector {
 public:
-    explicit Collector(ObservationIngress& ingress);
+    Collector(ObservationIngress& ingress, int64_t start_ms);
     Collector(const Collector&) = delete;
     Collector& operator=(const Collector&) = delete;
+
+    std::chrono::milliseconds InitialWait() const noexcept { return initial_wait_; }
 
     // Drains all attached SPSC rings under the current phase and retires empty retired rings.
     void Drain();
 
-    // Transitions into recording, snapshots and sorts active rows, resets the window,
-    // and reclaims dynamic IDs that have remained inactive for two consecutive recording windows.
-    std::vector<MetricRow> RotateWindow(int64_t boundary_ms_utc);
+    // Advances the nominal UTC minute boundary for the elapsed timer, drains pending rings,
+    // and either discards a missed minute or snapshots and rotates the completed window.
+    DeadlineResult OnDeadline(int64_t observed_ms);
 
-    // Discards the active window after a missed minute and enters recovering if already recording.
-    void MissWindow();
-
-    // Discards active window observations into dropped_partial_window_observations.
-    void DiscardWindow();
-
-    // Final shutdown drain: drains remaining samples under the current phase, transitions to
-    // stopped, and discards the final partial window.
-    void DiscardAndStop();
+    // Final shutdown path. When observed_ms is provided and has reached the pending boundary,
+    // flushes or misses that completed boundary first; then drains remaining samples, transitions
+    // to stopped, and discards any active partial window. Idempotent across repeated calls.
+    std::vector<MetricRow> Finish(std::optional<int64_t> observed_ms = std::nullopt);
 
 private:
+    friend struct CollectorTestAccess;
+
     enum class Phase { warming, recording, recovering, stopped };
 
     struct WindowSlot {
@@ -59,12 +55,18 @@ private:
     bool MatchesSample(uint32_t series_id, uint32_t generation) const noexcept;
     void RecordSample(uint32_t series_id, uint32_t generation, int64_t value);
     void ReclaimInactiveDynamic();
+    std::vector<MetricRow> StepBoundary(int64_t boundary_ms_utc, int64_t observed_ms);
+    std::vector<MetricRow> RotateWindow(int64_t boundary_ms_utc);
+    void MissWindow();
+    void DiscardWindow();
 
     ObservationIngress& ingress_;
     const size_t max_active_series_;
     StatsCounters& stats_;
     Phase phase_ = Phase::warming;
     int64_t timestamp_ms_utc_ = 0;
+    int64_t next_boundary_ms_ = 0;
+    std::chrono::milliseconds initial_wait_{0};
 
     uint64_t registry_version_ = 0;
     size_t pinned_count_ = 0;

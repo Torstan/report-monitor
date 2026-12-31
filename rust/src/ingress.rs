@@ -20,9 +20,11 @@ pub(crate) enum Wake {
     Stop,
 }
 
+pub(crate) const PINNED_GENERATION: u32 = 0;
+
 #[repr(C, align(16))]
 struct SampleSlot {
-    // High 32 bits: generation (0 = pinned SeriesHandle; >0 = dynamic Report() generation).
+    // High 32 bits: generation (PINNED_GENERATION = pinned SeriesHandle; >0 = dynamic Report()).
     // Low 32 bits: series_id.
     meta: AtomicU64,
     value: AtomicI64,
@@ -126,15 +128,18 @@ impl SpscRing {
     }
 }
 
-/// Producer-owned handle to one SPSC ring. Automatically `Send + !Sync` via `Cell<u64>`,
-/// enforcing single-thread hot-path ownership at compile time without `unsafe`.
-pub(crate) struct RingProducer {
+/// Single-thread-owned, lock-free recorder backed by a dedicated per-thread SPSC ring buffer.
+///
+/// `ThreadRecorder` is `Send` but `!Sync` via `Cell<u64>`, so Rust enforces single-thread
+/// hot-path ownership at compile time without `unsafe`. Dropping a `ThreadRecorder` retires its
+/// ring safely while the collector drains remaining samples and folds counters.
+pub struct ThreadRecorder {
     ring: Arc<SpscRing>,
     cached_write_idx: Cell<u64>,
     cached_read_idx: Cell<u64>,
 }
 
-impl RingProducer {
+impl ThreadRecorder {
     fn new(ring: Arc<SpscRing>) -> Self {
         Self {
             ring,
@@ -147,8 +152,15 @@ impl RingProducer {
         self.ring.closed.load(Acquire)
     }
 
+    /// Wait-free hot path: zero locks, zero heap allocations, zero syscalls, zero atomic RMWs.
+    /// Accepts any nonnegative integer observation value (unit-agnostic).
+    #[inline]
+    pub fn record(&self, handle: SeriesHandle, value: i64) -> bool {
+        self.try_push(handle.id, PINNED_GENERATION, value)
+    }
+
     #[inline(always)]
-    pub(crate) fn try_push(&self, series_id: u32, value: i64, generation: u32) -> bool {
+    pub(crate) fn try_push(&self, series_id: u32, generation: u32, value: i64) -> bool {
         if self.ring.closed.load(Relaxed) {
             return false;
         }
@@ -185,7 +197,7 @@ impl RingProducer {
     }
 }
 
-impl Drop for RingProducer {
+impl Drop for ThreadRecorder {
     fn drop(&mut self) {
         self.ring.retire();
     }
@@ -310,7 +322,7 @@ impl LocalKeyCache {
 
 struct LegacyThreadBinding {
     ingress_id: u64,
-    producer: RingProducer,
+    recorder: ThreadRecorder,
     cache_epoch: u64,
     cache: LocalKeyCache,
 }
@@ -346,7 +358,7 @@ pub(crate) struct ObservationIngress {
     registry_capacity: usize,
     ring_capacity: usize,
     closed: Arc<AtomicBool>,
-    pub stats: Arc<StatsCounters>,
+    stats: Arc<StatsCounters>,
     registry: Mutex<RegistryState>,
     registry_version: AtomicU64,
     reclaim_epoch: AtomicU64,
@@ -523,7 +535,7 @@ impl ObservationIngress {
         Ok(SeriesHandle { id })
     }
 
-    pub fn attach_ring(&self) -> Result<RingProducer, Error> {
+    pub fn attach_ring(&self) -> Result<ThreadRecorder, Error> {
         if self.is_closed() {
             return Err(Error("reporter is closed".into()));
         }
@@ -538,7 +550,7 @@ impl ObservationIngress {
             rings.pending_rings.push(ring.clone());
             self.has_pending_rings.store(true, Release);
         }
-        Ok(RingProducer::new(ring))
+        Ok(ThreadRecorder::new(ring))
     }
 
     fn resolve_or_register_dynamic(&self, metric_name: &str, tags: Tags<'_>) -> Option<(u32, u32)> {
@@ -569,13 +581,13 @@ impl ObservationIngress {
             let pos = match table.iter().position(|b| b.ingress_id == self.instance_id) {
                 Some(idx) => idx,
                 None => {
-                    table.retain(|b| !b.producer.is_closed());
-                    let Ok(producer) = self.attach_ring() else {
+                    table.retain(|b| !b.recorder.is_closed());
+                    let Ok(recorder) = self.attach_ring() else {
                         return;
                     };
                     table.push(LegacyThreadBinding {
                         ingress_id: self.instance_id,
-                        producer,
+                        recorder,
                         cache_epoch: 0,
                         cache: LocalKeyCache::default(),
                     });
@@ -611,7 +623,7 @@ impl ObservationIngress {
                     (id, generation)
                 }
             };
-            binding.producer.try_push(id, value, generation);
+            binding.recorder.try_push(id, generation, value);
         });
     }
 

@@ -2,78 +2,8 @@ use super::*;
 use crate::contract_tests::config;
 use crate::sender::tests::batch;
 use crate::sender::{Abort, Batch, WriteError};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-fn collector_with_ring(ring_capacity: usize) -> RotationWorker {
-    let stats = Arc::new(StatsCounters::default());
-    RotationWorker::new(
-        Arc::new(ObservationIngress::new(2000, ring_capacity, stats.clone())),
-        Arc::new(Sender::new(10, stats)),
-        DEFAULT_COLLECTOR_POLL_INTERVAL,
-    )
-}
-
-fn collector() -> RotationWorker {
-    collector_with_ring(DEFAULT_SPSC_RING_CAPACITY)
-}
-
-#[test]
-fn warms_recovers_and_flushes_only_a_completed_minute_on_stop() {
-    for (stop_at, sent) in [(359999, 0), (360000, 1)] {
-        let mut c = collector();
-        let q = c.ingress.clone();
-        let record = |value| q.report(value, "request", Tags::default());
-        record(10);
-        c.rotate_at(60000, 120000); // Missed even the first boundary.
-        record(10);
-        assert_eq!(q.snapshot_stats(), ReporterStats::default());
-        c.rotate_at(120000, 120000);
-        record(20);
-        assert_eq!(q.snapshot_stats().accepted_observations, 0);
-        c.rotate_at(180000, 240000);
-        record(5); // Waiting for recovery.
-        c.drain();
-        assert_eq!(q.snapshot_stats().dropped_partial_window_observations, 2);
-        c.rotate_at(300000, 300000);
-        record(30);
-        // Check the two sides of the next boundary to millisecond precision.
-        c.finish(360000, stop_at);
-        let s = q.snapshot_stats();
-        assert_eq!((s.pending_batches, s.pending_rows), (sent, sent));
-        assert_eq!(s.accepted_observations, 2);
-        assert_eq!(s.dropped_partial_window_observations, 3 - sent as u64);
-        assert_eq!(s.active_series, 0);
-    }
-}
-
-#[test]
-fn blocked_collector_accounts_for_all_32_producers_at_capacity() {
-    let mut c = collector_with_ring(1024);
-    c.rotate_at(60000, 60000);
-    let q = &c.ingress;
-    thread::scope(|scope| {
-        for _ in 0..32 {
-            scope.spawn(|| {
-                for _ in 0..10000 {
-                    q.report(7, "hot", ["succ"].into());
-                }
-            });
-        }
-    });
-    let before = q.snapshot_stats();
-    assert_eq!(before.accepted_observations, 0);
-    assert!(before.dropped_queue_full_observations > 0);
-    c.drain();
-    let rows = c.collector.rotate_window(120000);
-    let s = c.ingress.snapshot_stats();
-    assert_eq!(
-        s.accepted_observations + s.dropped_queue_full_observations,
-        320000
-    );
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].count as u64, s.accepted_observations);
-    assert_eq!(rows[0].sum, 7 * rows[0].count);
-}
+use crate::types::{DEFAULT_COLLECTOR_POLL_INTERVAL, DEFAULT_SPSC_RING_CAPACITY};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
 struct BlockingWriter {
     started: mpsc::Sender<()>,
@@ -183,10 +113,25 @@ fn worker_thread_init_runs_for_both_collector_and_sender() {
 
 #[test]
 fn elapsed_deadline_fires_even_when_the_wall_clock_moves_back() {
-    let c = collector();
-    let ingress = c.ingress.clone();
-    let worker =
-        thread::spawn(move || c.run(60000, Instant::now() + Duration::from_millis(15), || 30000));
+    let stats = Arc::new(StatsCounters::default());
+    let ingress = Arc::new(ObservationIngress::new(
+        2000,
+        DEFAULT_SPSC_RING_CAPACITY,
+        stats.clone(),
+    ));
+    let (collector, _) = Collector::new(ingress.clone(), 0);
+    let sender = Arc::new(Sender::new(10, stats));
+    let worker_ingress = ingress.clone();
+    let worker = thread::spawn(move || {
+        run_rotation(
+            worker_ingress,
+            collector,
+            sender,
+            DEFAULT_COLLECTOR_POLL_INTERVAL,
+            Instant::now() + Duration::from_millis(15),
+            || 30_000,
+        );
+    });
     let limit = Instant::now() + Duration::from_secs(2);
     while ingress.snapshot_stats().accepted_observations == 0 && Instant::now() < limit {
         ingress.report(10, "clock", Tags::default());
@@ -197,31 +142,74 @@ fn elapsed_deadline_fires_even_when_the_wall_clock_moves_back() {
     assert!(ingress.snapshot_stats().accepted_observations > 0);
 }
 
-#[test]
-fn early_deadline_before_boundary_does_not_flush_a_micro_window() {
-    let mut c = collector();
-    let ingress = c.ingress.clone();
-    // Open window [60_000, 120_000) and record one sample in it.
-    let (next_boundary, wait_ms) = next_boundary_after(60_000, 60_000);
-    assert_eq!((next_boundary, wait_ms), (120_000, 60_000));
-    c.rotate_at(60_000, 60_000);
-    ingress.report(7, "win1", Tags::default());
-    c.drain();
+struct RecordingWriter {
+    batches: Arc<Mutex<Vec<(String, usize)>>>,
+}
 
-    // Deadline fires 1 ms before nominal 120_000 boundary: must flush win1 once and schedule
-    // next boundary at 180_000 (~60 s away), NOT reschedule 120_000 1 ms away.
-    let (next_boundary, wait_ms) = next_boundary_after(next_boundary, 119_999);
-    assert_eq!((next_boundary, wait_ms), (180_000, 60_001));
-    c.rotate_at(120_000, 119_999);
-    assert_eq!(ingress.snapshot_stats().pending_batches, 1);
+impl BatchWriter for RecordingWriter {
+    async fn write(&mut self, batch: &Batch, _: &Abort) -> Result<(), WriteError> {
+        self.batches
+            .lock()
+            .unwrap()
+            .push((batch.flush_id.clone(), batch.rows.len()));
+        Ok(())
+    }
+}
 
-    // Report into the new [120_000, 180_000) window and stop at 120_005: must NOT flush win2.
-    ingress.report(11, "win2", Tags::default());
-    c.drain();
-    c.finish(next_boundary, 120_005);
-    let s = ingress.snapshot_stats();
-    assert_eq!(s.pending_batches, 1);
-    assert_eq!(s.dropped_partial_window_observations, 1);
+#[tokio::test]
+async fn run_rotation_enqueues_final_boundary_batch_and_closes_sender_on_stop() {
+    let stats = Arc::new(StatsCounters::default());
+    let ingress = Arc::new(ObservationIngress::new(
+        16,
+        DEFAULT_SPSC_RING_CAPACITY,
+        stats.clone(),
+    ));
+    let (collector, _) = Collector::new(ingress.clone(), 59_990);
+    let sender = Arc::new(Sender::new(4, stats));
+    let clock = Arc::new(AtomicI64::new(60_000));
+
+    let rot_ingress = ingress.clone();
+    let rot_sender = sender.clone();
+    let rot_clock = clock.clone();
+    let worker = thread::spawn(move || {
+        run_rotation(
+            rot_ingress,
+            collector,
+            rot_sender,
+            Duration::from_millis(1),
+            Instant::now() + Duration::from_millis(10),
+            move || rot_clock.load(Ordering::Acquire),
+        );
+    });
+
+    // Wait for [60_000, 120_000) to open and accept a sample.
+    let limit = Instant::now() + Duration::from_secs(2);
+    while ingress.snapshot_stats().accepted_observations == 0 {
+        assert!(
+            Instant::now() < limit,
+            "collector did not open recording window"
+        );
+        ingress.report(42, "stop_flush", Tags::default());
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    // Stop exactly at the 120_000 boundary: run_rotation must enqueue the batch and close the queue.
+    clock.store(120_000, Ordering::Release);
+    ingress.stop();
+    worker.join().unwrap();
+
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let writer = RecordingWriter {
+        batches: batches.clone(),
+    };
+    tokio::time::timeout(Duration::from_secs(2), sender.run(writer))
+        .await
+        .expect("sender queue must close on stop")
+        .unwrap();
+    let written = batches.lock().unwrap();
+    assert_eq!(written.len(), 1);
+    assert!(Uuid::parse_str(&written[0].0).is_ok());
+    assert_eq!(written[0].1, 1);
 }
 
 #[test]

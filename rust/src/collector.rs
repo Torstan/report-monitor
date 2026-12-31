@@ -1,7 +1,8 @@
 use crate::accumulator::{Accumulator, MetricRow, SeriesKey};
-use crate::ingress::{ObservationIngress, SpscRing};
+use crate::ingress::{ObservationIngress, SpscRing, PINNED_GENERATION};
 use crate::stats::StatsCounters;
 use std::sync::{atomic::Ordering::Relaxed, Arc};
+use std::time::Duration;
 
 const FLAG_ALLOCATED: u8 = 1;
 const FLAG_PINNED: u8 = 2;
@@ -9,14 +10,14 @@ const FLAG_INACTIVE_ONCE: u8 = 4;
 const FLAG_ACTIVE: u8 = 8;
 const FLAG_STATE_MASK: u8 = FLAG_ALLOCATED | FLAG_PINNED;
 
-pub(crate) const MINUTE_MS: i64 = 60_000;
-pub(crate) const MAX_EARLY_SLEW_MS: i64 = 1_000;
+const MINUTE_MS: i64 = 60_000;
+const MAX_EARLY_SLEW_MS: i64 = 1_000;
 
-pub(crate) fn next_minute_ms(observed_ms: i64) -> i64 {
+fn next_minute_ms(observed_ms: i64) -> i64 {
     observed_ms + (MINUTE_MS - observed_ms.rem_euclid(MINUTE_MS))
 }
 
-pub(crate) fn next_boundary_after(boundary_ms: i64, observed_ms: i64) -> (i64, u64) {
+fn next_boundary_after(boundary_ms: i64, observed_ms: i64) -> (i64, u64) {
     // If the steady timer fired slightly before wall time crossed `boundary_ms`,
     // advance past `boundary_ms` to avoid scheduling an immediate micro-window.
     let mut next = next_minute_ms(observed_ms);
@@ -48,6 +49,7 @@ struct CollectorCore {
     stats: Arc<StatsCounters>,
     phase: Phase,
     timestamp_ms: i64,
+    next_boundary_ms: i64,
     registry_version: u64,
     pinned_count: usize,
     generations: Vec<u32>,
@@ -59,13 +61,14 @@ struct CollectorCore {
 }
 
 impl CollectorCore {
-    fn new(limit: usize, stats: Arc<StatsCounters>) -> Self {
+    fn new(limit: usize, stats: Arc<StatsCounters>, next_boundary_ms: i64) -> Self {
         let initial = limit.min(2048);
         Self {
             limit,
             stats,
             phase: Phase::Warming,
             timestamp_ms: 0,
+            next_boundary_ms,
             registry_version: 0,
             pinned_count: 0,
             generations: Vec::with_capacity(initial),
@@ -118,7 +121,7 @@ impl CollectorCore {
             return false;
         }
         let f = self.flags[idx];
-        if generation == 0 {
+        if generation == PINNED_GENERATION {
             (f & FLAG_PINNED) != 0
         } else {
             (f & FLAG_ALLOCATED) != 0 && self.generations[idx] == generation
@@ -137,7 +140,7 @@ impl CollectorCore {
             self.sync_meta(ingress);
         }
         if !self.matches_sample(series_id, generation) {
-            if generation != 0 {
+            if generation != PINNED_GENERATION {
                 self.stats.dropped_observations.fetch_add(1, Relaxed);
             }
             return;
@@ -249,9 +252,6 @@ impl CollectorCore {
         let mut lost = 0u64;
         for &id in &self.active_ids {
             let idx = id as usize;
-            if let Some(flag) = self.flags.get_mut(idx) {
-                *flag &= !FLAG_INACTIVE_ONCE;
-            }
             if let Some(entry) = self.slots.get_mut(idx).and_then(Option::take) {
                 lost += entry.acc.count();
             }
@@ -286,14 +286,19 @@ pub(crate) struct Collector {
 }
 
 impl Collector {
-    pub fn new(ingress: Arc<ObservationIngress>) -> Self {
+    pub fn new(ingress: Arc<ObservationIngress>, now_ms: i64) -> (Self, Duration) {
         let limit = ingress.max_active_series();
         let stats = ingress.stats().clone();
-        Self {
-            ingress,
-            rings: Vec::new(),
-            core: CollectorCore::new(limit, stats),
-        }
+        let next_boundary_ms = next_minute_ms(now_ms);
+        let initial_wait = Duration::from_millis((next_boundary_ms - now_ms) as u64);
+        (
+            Self {
+                ingress,
+                rings: Vec::new(),
+                core: CollectorCore::new(limit, stats, next_boundary_ms),
+            },
+            initial_wait,
+        )
     }
 
     pub fn drain(&mut self) {
@@ -340,23 +345,35 @@ impl Collector {
         }
     }
 
-    pub fn rotate_window(&mut self, boundary_ms: i64) -> Vec<MetricRow> {
-        self.core.rotate_window(&self.ingress, boundary_ms)
+    fn step_boundary(&mut self, boundary_ms: i64, observed_ms: i64) -> Vec<MetricRow> {
+        self.drain();
+        if observed_ms >= boundary_ms + MINUTE_MS {
+            self.core.miss_window();
+            Vec::new()
+        } else {
+            self.core.rotate_window(&self.ingress, boundary_ms)
+        }
     }
 
-    #[cfg(test)]
-    pub fn discard_window(&mut self) {
-        self.core.discard_window();
+    pub fn on_deadline(&mut self, observed_ms: i64) -> (Vec<MetricRow>, Duration) {
+        let boundary = self.core.next_boundary_ms;
+        let (next_boundary, wait_ms) = next_boundary_after(boundary, observed_ms);
+        self.core.next_boundary_ms = next_boundary;
+        let rows = self.step_boundary(boundary, observed_ms);
+        (rows, Duration::from_millis(wait_ms))
     }
 
-    pub fn miss_window(&mut self) {
-        self.core.miss_window();
-    }
-
-    pub fn discard_and_stop(&mut self) {
+    pub fn finish(&mut self, observed_ms: i64) -> Vec<MetricRow> {
+        let rows = if self.core.phase != Phase::Stopped && observed_ms >= self.core.next_boundary_ms
+        {
+            self.step_boundary(self.core.next_boundary_ms, observed_ms)
+        } else {
+            Vec::new()
+        };
         self.drain();
         self.core.phase = Phase::Stopped;
         self.core.discard_window();
+        rows
     }
 
     // Used by benches/reporter_bench.rs via #[path] to benchmark real Collector recording.
@@ -367,3 +384,7 @@ impl Collector {
             .record_sample(&self.ingress, series_id, generation, value);
     }
 }
+
+#[cfg(test)]
+#[path = "collector_tests.rs"]
+mod tests;

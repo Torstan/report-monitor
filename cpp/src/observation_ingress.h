@@ -18,9 +18,11 @@
 
 namespace report_api::detail {
 
+inline constexpr uint32_t kPinnedGeneration = 0;
+
 struct alignas(16) Sample {
     uint32_t series_id;
-    // 0 = pinned SeriesHandle (never reclaimed); >0 = dynamic Report() generation tag.
+    // kPinnedGeneration = pinned SeriesHandle (never reclaimed); >0 = dynamic Report() tag.
     uint32_t generation;
     int64_t value;
 };
@@ -43,7 +45,8 @@ public:
     Status LockMemory();
 
     // Wait-free producer hot path: all hot metadata lives in a single L1 cache line.
-    bool TryPush(uint32_t series_id, int64_t value, uint32_t generation = 0) noexcept {
+    bool TryPush(uint32_t series_id, int64_t value,
+                 uint32_t generation = kPinnedGeneration) noexcept {
         if (__builtin_expect(prod_.closed->load(std::memory_order_relaxed), 0)) return false;
         if (__builtin_expect(series_id == SeriesHandle::kInvalidId, 0)) return false;
         if (__builtin_expect(value < 0, 0)) {

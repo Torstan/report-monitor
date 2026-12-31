@@ -11,7 +11,7 @@ use std::{
 #[allow(dead_code)]
 #[path = "../src/accumulator.rs"]
 mod accumulator;
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 #[path = "../src/collector.rs"]
 mod collector;
 #[allow(dead_code)]
@@ -135,28 +135,32 @@ fn window_workloads(keys: &[String]) {
         .iter()
         .map(|k| ingress.register_series(k, ["succ"].into()).unwrap())
         .collect();
-    let mut coll = collector::Collector::new(ingress);
-    coll.rotate_window(0);
+    let (mut coll, _) = collector::Collector::new(ingress, 0);
+    let _ = coll.on_deadline(60_000);
     for h in &handles {
-        coll.record_direct(h.id, 0, 10);
+        coll.record_direct(h.id, ingress::PINNED_GENERATION, 10);
     }
     let start = Instant::now();
     for i in 0..CALLS {
-        coll.record_direct(handles[i as usize % SERIES].id, 0, 10);
+        coll.record_direct(
+            handles[i as usize % SERIES].id,
+            ingress::PINNED_GENERATION,
+            10,
+        );
     }
     let accepted = stats.snapshot_shared().accepted_observations - SERIES as u64;
     assert_eq!(accepted, CALLS);
     measurement("active_series_2000", start.elapsed(), CALLS, accepted, 0);
 
-    coll.rotate_window(60_000);
+    let _ = coll.on_deadline(120_000);
     let start = Instant::now();
     let rotations = 12;
     let mut samples = 0;
     for cut in 0..rotations {
         for h in &handles {
-            coll.record_direct(h.id, 0, 10);
+            coll.record_direct(h.id, ingress::PINNED_GENERATION, 10);
         }
-        let rows = coll.rotate_window((cut as i64 + 2) * 60_000);
+        let (rows, _) = coll.on_deadline((cut as i64 + 3) * 60_000);
         assert_eq!(rows.len(), SERIES);
         samples += rows.iter().map(|r| r.count as u64).sum::<u64>();
     }

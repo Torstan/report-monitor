@@ -1,13 +1,12 @@
-use crate::collector::{next_boundary_after, next_minute_ms, Collector, MINUTE_MS};
+use crate::accumulator::MetricRow;
+use crate::collector::Collector;
 use crate::http_writer::HttpWriter;
-use crate::ingress::{ObservationIngress, RingProducer, Wake};
+use crate::ingress::{ObservationIngress, ThreadRecorder, Wake};
 use crate::sender::{Batch, BatchWriter, Sender};
 use crate::stats::StatsCounters;
 use crate::types::{
     CloseError, Config, Error, ReporterStats, SeriesHandle, Tags, WorkerRole, DEFAULT_TIMEOUT,
 };
-#[cfg(test)]
-use crate::types::{DEFAULT_COLLECTOR_POLL_INTERVAL, DEFAULT_SPSC_RING_CAPACITY};
 use std::sync::{atomic::Ordering::Relaxed, mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -44,86 +43,39 @@ fn runtime_metadata(
     Ok((host, env))
 }
 
-/// Single-thread-owned, lock-free recorder backed by a dedicated per-thread SPSC ring buffer.
-///
-/// `ThreadRecorder` is `Send` but `!Sync`, so Rust enforces single-thread hot-path ownership
-/// at compile time. Dropping a `ThreadRecorder` retires its ring safely while the collector
-/// drains remaining samples and folds counters.
-pub struct ThreadRecorder {
-    producer: RingProducer,
-}
-
-impl ThreadRecorder {
-    /// Wait-free hot path: zero locks, zero heap allocations, zero syscalls, zero atomic RMWs.
-    /// Accepts any nonnegative integer observation value (unit-agnostic).
-    #[inline]
-    pub fn record(&self, handle: SeriesHandle, value: i64) -> bool {
-        self.producer.try_push(handle.id, value, 0)
+fn enqueue_rows(sender: &Sender, rows: Vec<MetricRow>) {
+    if !rows.is_empty() {
+        sender.enqueue(Batch {
+            flush_id: Uuid::new_v4().to_string(),
+            rows,
+        });
     }
 }
 
-struct RotationWorker {
+fn run_rotation(
     ingress: Arc<ObservationIngress>,
-    collector: Collector,
-    poll_interval: Duration,
+    mut collector: Collector,
     sender: Arc<Sender>,
-}
-
-impl RotationWorker {
-    fn new(ingress: Arc<ObservationIngress>, sender: Arc<Sender>, poll_interval: Duration) -> Self {
-        let collector = Collector::new(ingress.clone());
-        Self {
-            ingress,
-            collector,
-            poll_interval,
-            sender,
-        }
-    }
-
-    fn drain(&mut self) {
-        self.collector.drain();
-    }
-
-    fn run(mut self, mut boundary: i64, mut deadline: Instant, clock: impl Fn() -> i64) {
-        loop {
-            match self.ingress.wait_step(deadline, self.poll_interval) {
-                Wake::Poll => self.drain(),
-                Wake::Deadline => {
-                    let observed = clock();
-                    let (next_boundary, wait_ms) = next_boundary_after(boundary, observed);
-                    deadline = Instant::now() + Duration::from_millis(wait_ms);
-                    self.rotate_at(boundary, observed);
-                    boundary = next_boundary;
-                }
-                Wake::Stop => {
-                    self.finish(boundary, clock());
-                    return;
-                }
+    poll_interval: Duration,
+    mut deadline: Instant,
+    clock: impl Fn() -> i64,
+) {
+    loop {
+        match ingress.wait_step(deadline, poll_interval) {
+            Wake::Poll => collector.drain(),
+            Wake::Deadline => {
+                let observed = clock();
+                let woke = Instant::now();
+                let (rows, wait) = collector.on_deadline(observed);
+                deadline = woke + wait;
+                enqueue_rows(&sender, rows);
+            }
+            Wake::Stop => {
+                enqueue_rows(&sender, collector.finish(clock()));
+                sender.close_queue();
+                return;
             }
         }
-    }
-
-    fn rotate_at(&mut self, boundary: i64, observed: i64) {
-        self.collector.drain();
-        if observed >= boundary + MINUTE_MS {
-            self.collector.miss_window();
-            return;
-        }
-        let rows = self.collector.rotate_window(boundary);
-        if !rows.is_empty() {
-            self.sender.enqueue(Batch {
-                flush_id: Uuid::new_v4().to_string(),
-                rows,
-            });
-        }
-    }
-
-    fn finish(&mut self, boundary: i64, observed: i64) {
-        if observed >= boundary {
-            self.rotate_at(boundary, observed);
-        }
-        self.collector.discard_and_stop();
-        self.sender.close_queue();
     }
 }
 
@@ -208,19 +160,23 @@ impl Reporter {
             let _ = delivery.join();
             return Err(error);
         }
-        let worker = RotationWorker::new(
-            ingress.clone(),
-            sender.clone(),
-            config.collector_poll_interval,
-        );
-        let now = now_ms();
-        let boundary = next_minute_ms(now);
-        let deadline = Instant::now() + Duration::from_millis((boundary - now) as u64);
+        let (collector, initial_wait) = Collector::new(ingress.clone(), now_ms());
+        let deadline = Instant::now() + initial_wait;
+        let rot_ingress = ingress.clone();
+        let rot_sender = sender.clone();
+        let poll_interval = config.collector_poll_interval;
         let rotation = match rotation_builder.spawn(move || {
             if let Some(init) = collector_init {
                 init.invoke(WorkerRole::Collector);
             }
-            worker.run(boundary, deadline, now_ms);
+            run_rotation(
+                rot_ingress,
+                collector,
+                rot_sender,
+                poll_interval,
+                deadline,
+                now_ms,
+            );
         }) {
             Ok(thread) => thread,
             Err(e) => {
@@ -255,9 +211,7 @@ impl Reporter {
 
     /// Allocates and pre-faults a dedicated per-thread SPSC ring on the calling thread.
     pub fn create_thread_recorder(&self) -> Result<ThreadRecorder, Error> {
-        Ok(ThreadRecorder {
-            producer: self.ingress.attach_ring()?,
-        })
+        self.ingress.attach_ring()
     }
 
     /// Enqueues a nonnegative observation value and up to five positional tags via

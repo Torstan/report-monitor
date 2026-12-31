@@ -156,10 +156,10 @@ fn window_limits_sorting_exact_totals_and_partial_loss() {
 
     let stats = Arc::new(StatsCounters::default());
     let ingress = Arc::new(ObservationIngress::new(3, 128, stats));
-    let mut collector = Collector::new(ingress.clone());
+    let (mut collector, _) = Collector::new(ingress.clone(), 0);
     let record =
         |value, name: &str, tag: &str| ingress.report(value, name, ["", "", "", "", tag].into());
-    assert!(collector.rotate_window(60000).is_empty());
+    assert!(collector.on_deadline(60_000).0.is_empty());
     record(8, "z", "a");
     let mut tag = String::from("z");
     record(9, "a", &tag);
@@ -180,7 +180,7 @@ fn window_limits_sorting_exact_totals_and_partial_loss() {
         (3, 5, 2)
     );
     assert_eq!((state.histogram_overflows, state.sum_overflows), (1, 1));
-    let rows = collector.rotate_window(120000);
+    let (rows, _) = collector.on_deadline(120_000);
     assert_eq!(
         rows.iter()
             .map(|r| (r.key.metric_name.as_str(), r.key.tags[4].as_str()))
@@ -201,8 +201,7 @@ fn window_limits_sorting_exact_totals_and_partial_loss() {
         (3, i64::MAX, 0, i64::MAX, 10, 1, 60000)
     );
     record(42, "excluded", "");
-    collector.drain();
-    collector.discard_window();
+    assert!(collector.finish(120_000).is_empty());
     let state = ingress.snapshot_stats();
     assert_eq!(
         (

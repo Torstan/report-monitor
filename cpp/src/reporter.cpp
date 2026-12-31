@@ -113,10 +113,11 @@ bool ThreadRecorder::Record(SeriesHandle handle, int64_t value) noexcept {
 }
 
 struct Reporter::Impl {
-    Impl(const Config& cfg, std::unique_ptr<BatchWriter> writer, RetryDelay retry_delay)
+    Impl(const Config& cfg, int64_t start_ms, std::unique_ptr<BatchWriter> writer,
+         RetryDelay retry_delay)
         : ingress(static_cast<size_t>(cfg.max_active_series), cfg.spsc_ring_capacity, stats,
                   cfg.lock_ring_memory),
-          collector(ingress),
+          collector(ingress, start_ms),
           sender(std::make_unique<SenderCore>(cfg.max_pending_batches, stats, std::move(writer),
                                               std::move(retry_delay))),
           poll_interval(cfg.collector_poll_interval),
@@ -136,17 +137,7 @@ struct Reporter::Impl {
 
     void Stop() { ingress.Stop(); }
 
-    Status RotateAt(int64_t boundary, int64_t observed) {
-        collector.Drain();
-        if (observed - boundary >= kMinuteMs) {
-            collector.MissWindow();
-            return {};
-        }
-        return EnqueueWindow(*sender, collector.RotateWindow(boundary));
-    }
-
-    Status RunCollector(const WorkerTiming& timing, int64_t boundary,
-                        steady_clock::time_point deadline) {
+    Status RunCollector(const WorkerTiming& timing, steady_clock::time_point deadline) {
         const DefaultWaitStep default_wait = [&](steady_clock::time_point d) {
             return ingress.WaitStep(d, poll_interval);
         };
@@ -159,22 +150,19 @@ struct Reporter::Impl {
             }
             const auto observed = timing.now_ms();
             if (wake == ObservationIngress::Wake::stop) {
-                return observed >= boundary ? RotateAt(boundary, observed) : Status{};
+                return EnqueueWindow(*sender, collector.Finish(observed));
             }
             // Elapsed time wakes the timer even when the wall clock moves back.
-            // Sample the next UTC boundary before snapshotting the old window.
-            const auto next = NextBoundaryAfter(boundary, observed);
-            deadline = steady_clock::now() + milliseconds(next.wait_ms);
-            auto status = RotateAt(boundary, observed);
+            // Sample monotonic wake time before snapshotting so rotation cost does not drift.
+            const auto woke = steady_clock::now();
+            auto step = collector.OnDeadline(observed);
+            deadline = woke + step.next_wait;
+            auto status = EnqueueWindow(*sender, std::move(step.rows));
             if (!status.ok()) return status;
-            boundary = next.boundary_ms;
         }
     }
 
-    void Start(WorkerTiming timing) {
-        const int64_t now = timing.now_ms();
-        const int64_t boundary = NextMinuteMs(now);
-        const auto due = steady_clock::now() + milliseconds(boundary - now);
+    void Start(WorkerTiming timing, steady_clock::time_point due) {
         sender_thread = std::thread([this] {
             try {
                 if (worker_thread_init) worker_thread_init(WorkerRole::kSender);
@@ -190,15 +178,15 @@ struct Reporter::Impl {
             close_done_cv.notify_all();
         });
         try {
-            rotation_thread = std::thread([this, timing = std::move(timing), boundary, due] {
+            rotation_thread = std::thread([this, timing = std::move(timing), due] {
                 try {
                     if (worker_thread_init) worker_thread_init(WorkerRole::kCollector);
-                    rotation_status = RunCollector(timing, boundary, due);
+                    rotation_status = RunCollector(timing, due);
                 } catch (const std::exception& e) {
                     rotation_status = {StatusCode::kInternal, e.what()};
                 }
                 Stop();
-                collector.DiscardAndStop();
+                (void)collector.Finish();
                 sender->CloseQueue();
             });
         } catch (...) {
@@ -249,10 +237,12 @@ Status ReporterFactory::Create(Config config, std::unique_ptr<BatchWriter> write
         writer = std::make_unique<CurlHttpWriter>(config, std::move(metadata.host),
                                                   std::move(metadata.env));
     }
-    auto impl = std::make_unique<Reporter::Impl>(config, std::move(writer),
+    const int64_t start_ms = timing.now_ms();
+    auto impl = std::make_unique<Reporter::Impl>(config, start_ms, std::move(writer),
                                                  std::move(timing.retry_delay));
+    const auto due = steady_clock::now() + impl->collector.InitialWait();
     auto reporter = std::unique_ptr<Reporter>(new Reporter(std::move(impl)));
-    reporter->impl_->Start(std::move(timing));
+    reporter->impl_->Start(std::move(timing), due);
     *out = std::move(reporter);
     return {};
 }

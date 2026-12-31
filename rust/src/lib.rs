@@ -31,13 +31,12 @@ mod sender;
 mod stats;
 mod types;
 
-pub use reporter::{Reporter, ThreadRecorder};
+pub use ingress::ThreadRecorder;
+pub use reporter::Reporter;
 pub use types::{
     CloseError, Config, Error, HttpConfig, ReporterStats, SeriesHandle, Tags, WorkerRole,
     WorkerThreadInit,
 };
 
-#[cfg(test)]
-mod collector_tests;
 #[cfg(test)]
 mod contract_tests;

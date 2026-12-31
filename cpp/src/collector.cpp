@@ -15,7 +15,13 @@ constexpr uint8_t kFlagInactiveOnce = 4;
 constexpr uint8_t kFlagActive = 8;
 constexpr uint8_t kFlagStateMask = kFlagAllocated | kFlagPinned;
 
-}  // namespace
+constexpr int64_t kMinuteMs = 60'000;
+constexpr int64_t kMaxEarlySlewMs = 1'000;
+
+struct NextBoundary {
+    int64_t boundary_ms;
+    int64_t wait_ms;
+};
 
 int64_t NextMinuteMs(int64_t now_ms) noexcept {
     using namespace std::chrono;
@@ -30,10 +36,14 @@ NextBoundary NextBoundaryAfter(int64_t boundary_ms, int64_t observed_ms) noexcep
     return {next, std::min(next - observed_ms, kMinuteMs + kMaxEarlySlewMs)};
 }
 
-Collector::Collector(ObservationIngress& ingress)
+}  // namespace
+
+Collector::Collector(ObservationIngress& ingress, int64_t start_ms)
     : ingress_(ingress),
       max_active_series_(ingress.max_active_series()),
-      stats_(ingress.stats()) {
+      stats_(ingress.stats()),
+      next_boundary_ms_(NextMinuteMs(start_ms)),
+      initial_wait_(std::chrono::milliseconds(next_boundary_ms_ - start_ms)) {
     const size_t initial = std::min<size_t>(max_active_series_, 2048);
     generations_.reserve(initial);
     flags_.reserve(initial);
@@ -78,7 +88,7 @@ void Collector::SyncMeta() {
 bool Collector::MatchesSample(uint32_t series_id, uint32_t generation) const noexcept {
     if (series_id >= flags_.size()) return false;
     const uint8_t f = flags_[series_id];
-    if (generation == 0) return (f & kFlagPinned) != 0;
+    if (generation == kPinnedGeneration) return (f & kFlagPinned) != 0;
     return (f & kFlagAllocated) != 0 && generations_[series_id] == generation;
 }
 
@@ -87,7 +97,7 @@ void Collector::RecordSample(uint32_t series_id, uint32_t generation, int64_t va
         SyncMeta();
     }
     if (!MatchesSample(series_id, generation)) {
-        if (generation != 0) {
+        if (generation != kPinnedGeneration) {
             stats_.dropped_observations.fetch_add(1, std::memory_order_relaxed);
         }
         return;
@@ -209,6 +219,33 @@ void Collector::Drain() {
     }
 }
 
+std::vector<MetricRow> Collector::StepBoundary(int64_t boundary_ms_utc, int64_t observed_ms) {
+    Drain();
+    if (observed_ms - boundary_ms_utc >= kMinuteMs) {
+        MissWindow();
+        return {};
+    }
+    return RotateWindow(boundary_ms_utc);
+}
+
+DeadlineResult Collector::OnDeadline(int64_t observed_ms) {
+    const int64_t boundary = next_boundary_ms_;
+    const auto next = NextBoundaryAfter(boundary, observed_ms);
+    next_boundary_ms_ = next.boundary_ms;
+    return {StepBoundary(boundary, observed_ms), std::chrono::milliseconds(next.wait_ms)};
+}
+
+std::vector<MetricRow> Collector::Finish(std::optional<int64_t> observed_ms) {
+    std::vector<MetricRow> rows;
+    if (phase_ != Phase::stopped && observed_ms && *observed_ms >= next_boundary_ms_) {
+        rows = StepBoundary(next_boundary_ms_, *observed_ms);
+    }
+    Drain();
+    phase_ = Phase::stopped;
+    DiscardWindow();
+    return rows;
+}
+
 std::vector<MetricRow> Collector::RotateWindow(int64_t boundary_ms_utc) {
     const bool was_recording = (phase_ == Phase::recording);
     phase_ = Phase::recording;
@@ -250,9 +287,6 @@ void Collector::MissWindow() {
 void Collector::DiscardWindow() {
     uint64_t count = 0;
     for (uint32_t id : active_ids_) {
-        if (id < flags_.size()) {
-            flags_[id] &= static_cast<uint8_t>(~kFlagInactiveOnce);
-        }
         if (slots_[id].acc) {
             count += static_cast<uint64_t>(slots_[id].acc->Count());
             slots_[id].acc.reset();
@@ -263,12 +297,6 @@ void Collector::DiscardWindow() {
     dynamic_active_count_ = 0;
     stats_.dropped_partial_window_observations.fetch_add(count, std::memory_order_relaxed);
     stats_.active_series.store(0, std::memory_order_relaxed);
-}
-
-void Collector::DiscardAndStop() {
-    Drain();
-    phase_ = Phase::stopped;
-    DiscardWindow();
 }
 
 }  // namespace report_api::detail

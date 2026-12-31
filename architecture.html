@@ -1164,12 +1164,12 @@
           <tr>
             <td><strong>内存安全与槽布局</strong></td>
             <td>16B trivial POD <code>Sample</code>，<code>posix_memalign</code> 按页对齐并 <code>memset</code> 预缺页；热路径元数据（48B）压入单个 L1 缓存行，<code>ProducerState</code>/<code>ConsumerState</code> 以 <code>alignas(256)</code> 隔离防相邻行预取伪共享。</td>
-            <td>保持 <code>#![forbid(unsafe_code)]</code> 与零新增依赖；<code>#[repr(C, align(16))] SampleSlot { AtomicU64, AtomicI64 }</code>，<code>Relaxed</code> 读写配对 256B 隔离的 <code>Release/Acquire</code> 游标；本地游标存于 <code>RingProducer</code>（<code>Cell&lt;u64&gt;</code>），<code>closed</code> 存于 <code>SpscRing</code>。</td>
+            <td>保持 <code>#![forbid(unsafe_code)]</code> 与零新增依赖；<code>#[repr(C, align(16))] SampleSlot { AtomicU64, AtomicI64 }</code>，<code>Relaxed</code> 读写配对 256B 隔离的 <code>Release/Acquire</code> 游标；本地游标存于 <code>ThreadRecorder</code>（<code>Cell&lt;u64&gt;</code>），<code>closed</code> 存于 <code>SpscRing</code>。</td>
           </tr>
           <tr>
             <td><strong>单线程所有权约束</strong></td>
             <td>API 契约约定单线程独占 <code>ThreadRecorder</code>（不可并发调 <code>Record</code>）；析构设 <code>retired</code>。</td>
-            <td><code>RingProducer</code> 持 <code>Cell&lt;u64&gt;</code> 本地游标，自动成为 <code>Send + !Sync</code>，在编译期禁止跨线程并发调 <code>record</code>；<code>Drop</code> 设 <code>retired</code>。</td>
+            <td><code>ThreadRecorder</code> 持 <code>Cell&lt;u64&gt;</code> 本地游标，自动成为 <code>Send + !Sync</code>，在编译期禁止跨线程并发调 <code>record</code>；<code>Drop</code> 设 <code>retired</code>。</td>
           </tr>
           <tr>
             <td><strong>物理页锁定与核亲和</strong></td>
